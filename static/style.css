@@ -76,6 +76,15 @@
   --shadow-btn: 0 8px 24px rgba(17, 24, 39, 0.16);
   --focus-ring: 4px solid #111827;
 
+  /* Camera-active translucent overlay tokens */
+  --camera-backdrop-bg: #0b1120;
+  --camera-subtitle-bg-fallback: rgba(15, 23, 42, 0.74);
+  --camera-subtitle-bg: rgba(15, 23, 42, 0.54);
+  --camera-subtitle-border: rgba(255, 255, 255, 0.26);
+  --camera-subtitle-label: rgba(226, 232, 240, 0.94);
+  --camera-subtitle-placeholder: rgba(241, 245, 249, 0.92);
+  --camera-overlay-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
+
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
 
@@ -117,6 +126,8 @@ button:focus-visible {
 
 /* Single-screen centered shell */
 .app-shell {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 780px;
   height: 100vh;
@@ -330,20 +341,21 @@ button:focus-visible {
 }
 
 .camera-panel {
-  flex-shrink: 0;
-  position: relative;
-  height: clamp(160px, 28dvh, 250px);
-  background-color: #0f172a;
-  border: 2px solid var(--border-card);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 0;
+  background-color: var(--camera-backdrop-bg);
   overflow: hidden;
+  pointer-events: none;
 }
 
 .camera-preview {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
+  object-position: center;
   display: block;
 }
 
@@ -351,15 +363,47 @@ button:focus-visible {
   transform: scaleX(-1);
 }
 
-.camera-overlay {
+.camera-focus-ring {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  padding: 10px 12px;
+  left: var(--focus-x, 50%);
+  top: var(--focus-y, 50%);
+  width: 72px;
+  height: 72px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 2.5px solid #facc15;
+  box-shadow:
+    0 0 0 2px rgba(15, 23, 42, 0.55),
+    inset 0 0 0 1.5px rgba(15, 23, 42, 0.45);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.camera-focus-ring[data-animating="true"] {
+  animation: focusReticlePulse 0.38s ease-out forwards;
+}
+
+@keyframes focusReticlePulse {
+  0% {
+    transform: translate(-50%, -50%) scale(1.35);
+    opacity: 0.25;
+  }
+  35% {
+    transform: translate(-50%, -50%) scale(0.95);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.92;
+  }
+}
+
+.camera-overlay {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: var(--space-xs);
   pointer-events: none;
 }
@@ -375,8 +419,10 @@ button:focus-visible {
   min-height: 36px;
   padding: 6px 12px;
   border-radius: var(--radius-pill);
+  border: 1.5px solid rgba(255, 255, 255, 0.24);
   background-color: rgba(15, 23, 42, 0.82);
   color: var(--text-on-dark);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
   font-size: 0.95rem;
   font-weight: 700;
   line-height: 1.2;
@@ -478,6 +524,70 @@ button:focus-visible {
   font-size: clamp(1.35rem, 3.5vw, 1.85rem);
   font-weight: 500;
   line-height: 1.55;
+}
+
+/* Camera-active translucent overlay mode */
+.app-shell[data-camera-active="true"] .subtitle-stage {
+  justify-content: space-between;
+}
+
+.app-shell[data-camera-active="true"] .subtitle-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 58%;
+  padding: 18px 20px;
+  background-color: var(--camera-subtitle-bg-fallback);
+  border: 1.5px solid var(--camera-subtitle-border);
+  box-shadow: var(--camera-overlay-shadow);
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .camera-badge,
+  .camera-switch-btn {
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+
+  .app-shell[data-camera-active="true"] .subtitle-card {
+    background-color: var(--camera-subtitle-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+  }
+}
+
+.app-shell[data-camera-active="true"] .subtitle-label {
+  color: var(--camera-subtitle-label);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72);
+}
+
+.app-shell[data-camera-active="true"] .subtitle-text {
+  flex: 0 1 auto;
+  color: var(--text-on-dark);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.82);
+  scrollbar-color: rgba(255, 255, 255, 0.45) transparent;
+}
+
+.app-shell[data-camera-active="true"] .subtitle-text[data-empty="true"] {
+  color: var(--camera-subtitle-placeholder);
+  font-size: clamp(1.15rem, 3vw, 1.5rem);
+  line-height: 1.45;
+}
+
+.app-shell[data-camera-active="true"] .status-banner,
+.app-shell[data-camera-active="true"] .notice-banner {
+  box-shadow: var(--camera-overlay-shadow);
+}
+
+.app-shell[data-camera-active="true"] .call-btn,
+.app-shell[data-camera-active="true"] .camera-btn {
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: var(--camera-overlay-shadow);
+}
+
+.app-shell[data-camera-active="true"] button:focus-visible {
+  outline: 4px solid #ffffff;
+  outline-offset: 4px;
 }
 
 /* Zone 3: Primary Call Button + Secondary Camera Toggle */
@@ -709,6 +819,11 @@ button:focus-visible {
     border-radius: 20px;
   }
 
+  .app-shell[data-camera-active="true"] .subtitle-card {
+    max-height: 55%;
+    padding: 14px 16px;
+  }
+
   .call-btn {
     --btn-radius: 22px;
     padding: 14px 16px;
@@ -760,6 +875,11 @@ button:focus-visible {
     gap: 6px;
   }
 
+  .app-shell[data-camera-active="true"] .subtitle-card {
+    max-height: 68%;
+    padding: 12px 16px;
+  }
+
   .subtitle-text[data-empty="false"] {
     font-size: clamp(1.5rem, 4vw, 2.2rem);
     line-height: 1.45;
@@ -767,10 +887,6 @@ button:focus-visible {
 
   .subtitle-text[data-empty="true"] {
     font-size: clamp(1.2rem, 3vw, 1.55rem);
-  }
-
-  .camera-panel {
-    height: clamp(120px, 24dvh, 170px);
   }
 
   .call-btn {
@@ -796,6 +912,93 @@ button:focus-visible {
   }
 }
 
+/* Mobile-only landscape orientation guard */
+.orientation-guard {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  align-items: center;
+  justify-content: center;
+  padding:
+    max(20px, env(safe-area-inset-top, 0px))
+    max(24px, env(safe-area-inset-right, 0px))
+    max(20px, env(safe-area-inset-bottom, 0px))
+    max(24px, env(safe-area-inset-left, 0px));
+  background-color: rgba(15, 23, 42, 0.94);
+  color: var(--text-on-dark);
+  text-align: center;
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .orientation-guard {
+    background-color: rgba(15, 23, 42, 0.88);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+}
+
+.orientation-guard-card {
+  max-width: 440px;
+  width: 100%;
+  padding: 24px 28px;
+  border-radius: var(--radius-lg);
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  background-color: rgba(30, 41, 59, 0.86);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.orientation-guard-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 68px;
+  height: 68px;
+  color: #facc15;
+  animation: rotatePhoneHint 2.2s ease-in-out infinite;
+}
+
+.orientation-guard-title {
+  margin: 0;
+  font-size: clamp(1.35rem, 3.6vw, 1.75rem);
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--text-on-dark);
+}
+
+.orientation-guard-desc {
+  margin: 0;
+  font-size: clamp(1rem, 2.6vw, 1.15rem);
+  font-weight: 500;
+  line-height: 1.5;
+  color: rgba(241, 245, 249, 0.92);
+}
+
+@keyframes rotatePhoneHint {
+  0%,
+  20% {
+    transform: rotate(-90deg);
+  }
+  55%,
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@media (orientation: landscape) and (hover: none) and (pointer: coarse) and (max-height: 540px) {
+  .orientation-guard {
+    display: flex;
+  }
+}
+
+.orientation-guard[data-blocked="true"] {
+  display: flex;
+}
+
 /* Reduced motion preference */
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -813,6 +1016,16 @@ button:focus-visible {
   }
 
   .call-btn[data-state="listening"] .call-btn-icon {
+    transform: none;
+  }
+
+  .camera-focus-ring[data-animating="true"] {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+
+  .orientation-guard-icon {
+    animation: none;
     transform: none;
   }
 }

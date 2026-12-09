@@ -6,6 +6,7 @@ import {
 } from './video/camera-engine.js';
 
 export const MAX_WS_BUFFERED_BYTES_FOR_VIDEO = 512 * 1024;
+export const MOBILE_LANDSCAPE_MAX_HEIGHT = 540;
 
 const FALLBACK_CONFIG = {
   model: 'gemini-4-live',
@@ -217,8 +218,184 @@ export function formatAudioLevel(rms) {
   return scaled <= 0.005 ? '0' : scaled.toFixed(2);
 }
 
+/**
+ * Derive camera backdrop and overlay control visibility/state from runtime flags.
+ *
+ * @param {{ isCameraActive?: boolean, isSwitchingCamera?: boolean, sessionState?: string, canSwitchCamera?: boolean, cameraFacingMode?: string }} [flags]
+ * @returns {{ showCameraBackdrop: boolean, isStreaming: boolean, badgeText: string, showSwitchButton: boolean, isMirrored: boolean }}
+ */
+export function deriveCameraUiState({
+  isCameraActive = false,
+  isSwitchingCamera = false,
+  sessionState = 'idle',
+  canSwitchCamera = false,
+  cameraFacingMode = 'environment',
+} = {}) {
+  const showCameraBackdrop = Boolean(isCameraActive) || Boolean(isSwitchingCamera);
+  const isStreaming = Boolean(isCameraActive) && sessionState === 'active';
+  return {
+    showCameraBackdrop,
+    isStreaming,
+    badgeText: isStreaming ? 'Đang chia sẻ camera' : 'Xem trước camera',
+    showSwitchButton: Boolean(canSwitchCamera) && showCameraBackdrop,
+    isMirrored: cameraFacingMode === 'user',
+  };
+}
+
+/**
+ * Map viewport pointer coordinates onto normalized `[0, 1]` video coordinates
+ * matching `object-fit: contain; object-position: center;` (and optional X-mirroring).
+ * Returns `null` when dimensions are invalid or the tap falls outside the rendered video rect.
+ *
+ * @param {{
+ *   clientX: number,
+ *   clientY: number,
+ *   containerRect: { left: number, top: number, width: number, height: number } | null | undefined,
+ *   videoWidth: number,
+ *   videoHeight: number,
+ *   isMirrored?: boolean
+ * }} params
+ * @returns {{ x: number, y: number } | null}
+ */
+export function mapViewportPointToNormalizedVideoPoint({
+  clientX,
+  clientY,
+  containerRect,
+  videoWidth,
+  videoHeight,
+  isMirrored = false,
+}) {
+  if (
+    !containerRect ||
+    !Number.isFinite(containerRect.width) ||
+    !Number.isFinite(containerRect.height) ||
+    containerRect.width <= 0 ||
+    containerRect.height <= 0 ||
+    !Number.isFinite(containerRect.left) ||
+    !Number.isFinite(containerRect.top) ||
+    !Number.isFinite(videoWidth) ||
+    videoWidth <= 0 ||
+    !Number.isFinite(videoHeight) ||
+    videoHeight <= 0 ||
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY)
+  ) {
+    return null;
+  }
+
+  const containerAspect = containerRect.width / containerRect.height;
+  const videoAspect = videoWidth / videoHeight;
+
+  let renderedWidth;
+  let renderedHeight;
+  let offsetX;
+  let offsetY;
+
+  if (videoAspect > containerAspect) {
+    renderedWidth = containerRect.width;
+    renderedHeight = containerRect.width / videoAspect;
+    offsetX = containerRect.left;
+    offsetY = containerRect.top + (containerRect.height - renderedHeight) / 2;
+  } else {
+    renderedHeight = containerRect.height;
+    renderedWidth = containerRect.height * videoAspect;
+    offsetX = containerRect.left + (containerRect.width - renderedWidth) / 2;
+    offsetY = containerRect.top;
+  }
+
+  if (
+    clientX < offsetX ||
+    clientX > offsetX + renderedWidth ||
+    clientY < offsetY ||
+    clientY > offsetY + renderedHeight
+  ) {
+    return null;
+  }
+
+  const rawX = (clientX - offsetX) / renderedWidth;
+  const rawY = (clientY - offsetY) / renderedHeight;
+  const mappedX = isMirrored ? 1 - rawX : rawX;
+
+  return {
+    x: Number(Math.min(1, Math.max(0, mappedX)).toFixed(4)),
+    y: Number(Math.min(1, Math.max(0, rawY)).toFixed(4)),
+  };
+}
+
+/**
+ * Determine whether a tap target belongs to interactive UI chrome or subtitle overlays
+ * that should not trigger camera tap-to-focus.
+ *
+ * @param {EventTarget | null | undefined} target
+ * @returns {boolean}
+ */
+export function isTapFocusBlockedTarget(target) {
+  if (!target || typeof target.closest !== 'function') {
+    return true;
+  }
+  return Boolean(
+    target.closest(
+      'button, a, input, select, textarea, [role="button"], .status-banner, .notice-banner, .camera-badge, .camera-switch-btn, .subtitle-card, .action-stage, .orientation-guard',
+    ),
+  );
+}
+
+/**
+ * Determine whether the current viewport matches a mobile phone held in landscape orientation.
+ * Desktop monitors, laptops (including touch laptops with a fine primary pointer), and tablets
+ * with taller viewports return false.
+ *
+ * @param {{ width: number, height: number, isCoarsePointer: boolean, canHover: boolean }} [metrics]
+ * @returns {boolean}
+ */
+export function isMobileLandscapeBlocked({
+  width = 0,
+  height = 0,
+  isCoarsePointer = false,
+  canHover = true,
+} = {}) {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return false;
+  }
+  return (
+    Boolean(isCoarsePointer) &&
+    !canHover &&
+    width > height &&
+    height <= MOBILE_LANDSCAPE_MAX_HEIGHT
+  );
+}
+
+/**
+ * Attempt to lock the screen orientation to portrait using the Screen Orientation API.
+ * Always resolves to a boolean and fails silently on unsupported browsers/contexts.
+ *
+ * @param {{ orientation?: { lock?: (orientation: string) => Promise<void> } } | null} [screenObj]
+ * @returns {Promise<boolean>}
+ */
+export async function tryLockPortraitOrientation(
+  screenObj = typeof globalThis.screen !== 'undefined' ? globalThis.screen : null,
+) {
+  const orientation = screenObj && typeof screenObj === 'object' ? screenObj.orientation : null;
+  if (!orientation || typeof orientation.lock !== 'function') {
+    return false;
+  }
+  try {
+    await orientation.lock('portrait');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function initApp() {
   const els = {
+    appShell: document.getElementById('app-shell'),
+    orientationGuard: document.getElementById('orientation-guard'),
     statusBanner: document.getElementById('status-banner'),
     statusText: document.getElementById('status-text'),
     noticeBanner: document.getElementById('notice-banner'),
@@ -232,6 +409,8 @@ export function initApp() {
     iconStop: document.querySelector('#call-btn .icon-stop'),
     cameraPanel: document.getElementById('camera-panel'),
     cameraPreview: document.getElementById('camera-preview'),
+    cameraFocusRing: document.getElementById('camera-focus-ring'),
+    cameraControls: document.getElementById('camera-controls'),
     cameraBadge: document.getElementById('camera-badge'),
     cameraBadgeText: document.getElementById('camera-badge-text'),
     cameraSwitchBtn: document.getElementById('camera-switch-btn'),
@@ -250,8 +429,13 @@ export function initApp() {
   let isCameraActive = false;
   let cameraFacingMode = 'environment';
   let canSwitchCamera = false;
+  let canFocusCamera = false;
+  let focusRingTimerId = null;
+  let focusReqSeq = 0;
+  let activePointerTap = null;
   let isCameraBusy = false;
   let isSwitchingCamera = false;
+  let isOrientationBlocked = false;
   let ws = null;
   let stopPromise = null;
   let cachedCameraOffPayload = null;
@@ -295,6 +479,35 @@ export function initApp() {
     if (el && el.getAttribute(name) !== value) {
       el.setAttribute(name, value);
     }
+  }
+
+  function hideFocusRing() {
+    if (focusRingTimerId !== null) {
+      clearTimeout(focusRingTimerId);
+      focusRingTimerId = null;
+    }
+    if (els.cameraFocusRing) {
+      els.cameraFocusRing.dataset.animating = 'false';
+      setHidden(els.cameraFocusRing, true);
+    }
+  }
+
+  function showFocusRing(clientX, clientY) {
+    if (!els.cameraFocusRing || !els.cameraPanel) {
+      return;
+    }
+    if (focusRingTimerId !== null) {
+      clearTimeout(focusRingTimerId);
+      focusRingTimerId = null;
+    }
+    const panelRect = els.cameraPanel.getBoundingClientRect();
+    els.cameraFocusRing.style.setProperty('--focus-x', `${Math.round(clientX - panelRect.left)}px`);
+    els.cameraFocusRing.style.setProperty('--focus-y', `${Math.round(clientY - panelRect.top)}px`);
+    els.cameraFocusRing.dataset.animating = 'false';
+    setHidden(els.cameraFocusRing, false);
+    void els.cameraFocusRing.offsetWidth;
+    els.cameraFocusRing.dataset.animating = 'true';
+    focusRingTimerId = setTimeout(hideFocusRing, 900);
   }
 
   function flushLevelUpdate() {
@@ -405,11 +618,16 @@ export function initApp() {
         ws.send(JSON.stringify({ type: 'video_frame', mimeType, data }));
       }
     },
-    onStateChange({ active, facingMode, canSwitchCamera: canSwitch }) {
+    onStateChange({ active, facingMode, canSwitchCamera: canSwitch, canFocus }) {
       const wasCameraActive = isCameraActive;
       isCameraActive = Boolean(active);
       cameraFacingMode = facingMode === 'user' ? 'user' : 'environment';
       canSwitchCamera = Boolean(canSwitch);
+      canFocusCamera = Boolean(canFocus);
+      if (!isCameraActive || !canFocusCamera) {
+        focusReqSeq += 1;
+        hideFocusRing();
+      }
       if (
         shouldSendCameraOffFrame({
           wasCameraActive,
@@ -466,6 +684,33 @@ export function initApp() {
     setText(els.noticeText, '');
   }
 
+  function readOrientationBlocked() {
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    if (typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    const isCoarsePointer = window.matchMedia('(pointer: coarse)').matches;
+    const canHover = window.matchMedia('(hover: hover)').matches;
+    return isMobileLandscapeBlocked({ width, height, isCoarsePointer, canHover });
+  }
+
+  function syncOrientationGuard() {
+    const blocked = readOrientationBlocked();
+    isOrientationBlocked = blocked;
+    setDataset(els.orientationGuard, 'blocked', blocked ? 'true' : 'false');
+    setAttr(els.orientationGuard, 'aria-hidden', blocked ? 'false' : 'true');
+    setDataset(els.appShell, 'orientationBlocked', blocked ? 'true' : 'false');
+    if (els.appShell && 'inert' in els.appShell) {
+      els.appShell.inert = blocked;
+    }
+    if (blocked) {
+      activePointerTap = null;
+      focusReqSeq += 1;
+      hideFocusRing();
+    }
+  }
+
   function syncUi() {
     const status = deriveUiStatus({
       sessionState,
@@ -489,15 +734,22 @@ export function initApp() {
       scheduleLevelUpdate('0');
     }
 
-    const showCameraPanel = isCameraActive || isSwitchingCamera;
-    setHidden(els.cameraPanel, !showCameraPanel);
-    setDataset(els.cameraPreview, 'mirrored', cameraFacingMode === 'user' ? 'true' : 'false');
+    const cameraUi = deriveCameraUiState({
+      isCameraActive,
+      isSwitchingCamera,
+      sessionState,
+      canSwitchCamera,
+      cameraFacingMode,
+    });
+    setDataset(els.appShell, 'cameraActive', cameraUi.showCameraBackdrop ? 'true' : 'false');
+    setHidden(els.cameraPanel, !cameraUi.showCameraBackdrop);
+    setHidden(els.cameraControls, !cameraUi.showCameraBackdrop);
+    setDataset(els.cameraPreview, 'mirrored', cameraUi.isMirrored ? 'true' : 'false');
 
-    const isStreaming = isCameraActive && sessionState === 'active';
-    setDataset(els.cameraBadge, 'streaming', isStreaming ? 'true' : 'false');
-    setText(els.cameraBadgeText, isStreaming ? 'Đang chia sẻ camera' : 'Xem trước camera');
+    setDataset(els.cameraBadge, 'streaming', cameraUi.isStreaming ? 'true' : 'false');
+    setText(els.cameraBadgeText, cameraUi.badgeText);
 
-    setHidden(els.cameraSwitchBtn, !(canSwitchCamera && showCameraPanel));
+    setHidden(els.cameraSwitchBtn, !cameraUi.showSwitchButton);
     setDisabled(els.cameraSwitchBtn, isCameraBusy || sessionState === 'stopping');
 
     setDataset(els.cameraBtn, 'active', isCameraActive ? 'true' : 'false');
@@ -760,6 +1012,8 @@ export function initApp() {
         }
       }
 
+      focusReqSeq += 1;
+      hideFocusRing();
       cameraEngine.stop();
       await audioEngine.stop();
       cancelPendingFrames({ flushSubtitles: true });
@@ -781,6 +1035,7 @@ export function initApp() {
   els.noticeDismiss.addEventListener('click', hideNotice);
 
   els.callBtn.addEventListener('click', () => {
+    void tryLockPortraitOrientation(window.screen);
     if (sessionState === 'idle') {
       void startSession();
     } else if (sessionState === 'connecting' || sessionState === 'active') {
@@ -790,6 +1045,7 @@ export function initApp() {
 
   if (els.cameraBtn) {
     els.cameraBtn.addEventListener('click', async () => {
+      void tryLockPortraitOrientation(window.screen);
       if (isCameraBusy || sessionState === 'stopping') {
         return;
       }
@@ -799,7 +1055,9 @@ export function initApp() {
         if (!cameraEngine.isActive) {
           await cameraEngine.start({ videoElement: els.cameraPreview });
         } else {
-          cameraEngine.stop();
+          focusReqSeq += 1;
+      hideFocusRing();
+      cameraEngine.stop();
         }
       } catch (err) {
         showNotice(formatCameraErrorMessage(err), 'error');
@@ -833,8 +1091,84 @@ export function initApp() {
     });
   }
 
+  if (els.appShell) {
+    els.appShell.addEventListener('pointerdown', (event) => {
+      if (isOrientationBlocked) {
+        activePointerTap = null;
+        return;
+      }
+      if (
+        event.isPrimary === false ||
+        (event.pointerType === 'mouse' && event.button !== 0) ||
+        isTapFocusBlockedTarget(event.target)
+      ) {
+        activePointerTap = null;
+        return;
+      }
+      activePointerTap = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startY: event.clientY,
+      };
+    });
+
+    els.appShell.addEventListener('pointercancel', (event) => {
+      if (activePointerTap && event.pointerId === activePointerTap.pointerId) {
+        activePointerTap = null;
+      }
+    });
+
+    els.appShell.addEventListener('pointerup', async (event) => {
+      if (isOrientationBlocked) {
+        activePointerTap = null;
+        return;
+      }
+      if (!activePointerTap || event.pointerId !== activePointerTap.pointerId) {
+        return;
+      }
+      const { startX, startY } = activePointerTap;
+      activePointerTap = null;
+
+      if (Math.hypot(event.clientX - startX, event.clientY - startY) > 12) {
+        return;
+      }
+      if (
+        !isCameraActive ||
+        isCameraBusy ||
+        isSwitchingCamera ||
+        !canFocusCamera ||
+        sessionState === 'stopping'
+      ) {
+        return;
+      }
+      if (isTapFocusBlockedTarget(event.target) || !els.cameraPanel || !els.cameraPreview) {
+        return;
+      }
+
+      const normalized = mapViewportPointToNormalizedVideoPoint({
+        clientX: event.clientX,
+        clientY: event.clientY,
+        containerRect: els.cameraPanel.getBoundingClientRect(),
+        videoWidth: els.cameraPreview.videoWidth,
+        videoHeight: els.cameraPreview.videoHeight,
+        isMirrored: cameraFacingMode === 'user',
+      });
+      if (!normalized) {
+        return;
+      }
+
+      const reqSeq = ++focusReqSeq;
+      const focused = await cameraEngine.focusAtPoint(normalized);
+      if (focused && reqSeq === focusReqSeq && isCameraActive && canFocusCamera) {
+        showFocusRing(event.clientX, event.clientY);
+      }
+    });
+  }
+
   window.addEventListener('beforeunload', () => {
     cancelPendingFrames({ flushSubtitles: false });
+    focusReqSeq += 1;
+    hideFocusRing();
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({ type: 'stop' }));
@@ -847,7 +1181,15 @@ export function initApp() {
     void audioEngine.stop();
   });
 
+  window.addEventListener('resize', syncOrientationGuard);
+  window.addEventListener('orientationchange', syncOrientationGuard);
+  if (window.screen?.orientation && typeof window.screen.orientation.addEventListener === 'function') {
+    window.screen.orientation.addEventListener('change', syncOrientationGuard);
+  }
+
   syncUi();
+  syncOrientationGuard();
+  void tryLockPortraitOrientation(window.screen);
   void loadConfig();
 }
 

@@ -3,11 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#f7f6f2">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <title>gehihi-talking — Trò chuyện giọng nói</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <div class="app-shell">
+  <section id="camera-panel" class="camera-panel" aria-label="Xem trước camera" hidden>
+    <video id="camera-preview" class="camera-preview" autoplay playsinline muted data-mirrored="false"></video>
+    <div id="camera-focus-ring" class="camera-focus-ring" aria-hidden="true" hidden></div>
+  </section>
+
+  <div id="app-shell" class="app-shell" data-camera-active="false">
     <header class="status-header">
       <div id="status-banner" class="status-banner" data-state="idle" role="status" aria-live="polite">
         <span class="status-dot" aria-hidden="true"></span>
@@ -23,25 +33,22 @@
     </div>
 
     <main class="subtitle-stage">
-      <section id="camera-panel" class="camera-panel" aria-label="Xem trước camera" hidden>
-        <video id="camera-preview" class="camera-preview" autoplay playsinline muted data-mirrored="false"></video>
-        <div class="camera-overlay">
-          <span id="camera-badge" class="camera-badge" data-streaming="false">
-            <span class="camera-badge-dot" aria-hidden="true"></span>
-            <span id="camera-badge-text">Xem trước camera</span>
-          </span>
-          <button id="camera-switch-btn" class="camera-switch-btn" type="button" aria-label="Đổi camera trước hoặc sau" hidden>
-            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
-              <path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" />
-              <circle cx="12" cy="12" r="3" />
-              <path d="m18 22-3-3 3-3" />
-              <path d="m6 2 3 3-3 3" />
-            </svg>
-            <span>Đổi camera</span>
-          </button>
-        </div>
-      </section>
+      <div id="camera-controls" class="camera-overlay" hidden>
+        <span id="camera-badge" class="camera-badge" data-streaming="false">
+          <span class="camera-badge-dot" aria-hidden="true"></span>
+          <span id="camera-badge-text">Xem trước camera</span>
+        </span>
+        <button id="camera-switch-btn" class="camera-switch-btn" type="button" aria-label="Đổi camera trước hoặc sau" hidden>
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+            <path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" />
+            <circle cx="12" cy="12" r="3" />
+            <path d="m18 22-3-3 3-3" />
+            <path d="m6 2 3 3-3 3" />
+          </svg>
+          <span>Đổi camera</span>
+        </button>
+      </div>
 
       <section id="subtitle-card" class="subtitle-card" aria-live="polite" aria-atomic="false">
         <p id="subtitle-label" class="subtitle-label">Trợ lý trả lời</p>
@@ -81,6 +88,32 @@
         <span id="camera-btn-hint" class="camera-btn-hint">Cho trợ lý nhìn thấy</span>
       </button>
     </footer>
+  </div>
+
+  <div
+    id="orientation-guard"
+    class="orientation-guard"
+    data-blocked="false"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="orientation-guard-title"
+    aria-describedby="orientation-guard-desc"
+    aria-hidden="true"
+  >
+    <div class="orientation-guard-card">
+      <div class="orientation-guard-icon" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="20" y="10" width="24" height="44" rx="5" />
+          <line x1="29" y1="47" x2="35" y2="47" />
+          <path d="M10 34a18 18 0 0 1 6-14" />
+          <polyline points="10 20 16 20 16 26" />
+        </svg>
+      </div>
+      <h2 id="orientation-guard-title" class="orientation-guard-title">Vui lòng xoay dọc điện thoại</h2>
+      <p id="orientation-guard-desc" class="orientation-guard-desc">
+        Ứng dụng hoạt động tốt nhất ở màn hình dọc. Cuộc trò chuyện của bạn vẫn được giữ nguyên.
+      </p>
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>
