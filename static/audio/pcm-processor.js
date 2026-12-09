@@ -1,12 +1,13 @@
 /**
  * AudioWorkletProcessor that captures mono microphone input at the native
  * AudioContext sample rate, downsamples to 16 kHz via linear interpolation
- * with fractional phase carry-over, and posts 100 ms (1600-sample) 16-bit
+ * with fractional phase carry-over, and posts 40 ms (640-sample) 16-bit
  * signed little-endian PCM chunks to the main thread.
  */
 class PcmCaptureProcessor extends AudioWorkletProcessor {
   static TARGET_SAMPLE_RATE = 16000;
-  static CHUNK_SAMPLES = 1600; // 100 ms at 16 kHz = 3200 bytes
+  static CHUNK_SAMPLES = 640; // 40 ms at 16 kHz = 1280 bytes
+  static HP_ALPHA = 0.954; // ~120 Hz 1st-order high-pass filter at 16 kHz
 
   constructor() {
     super();
@@ -15,6 +16,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this._sumSquares = 0;
     this._phase = 0;
     this._prevSample = 0;
+    this._hpPrevX = 0;
+    this._hpPrevY = 0;
     this._muted = false;
 
     this.port.onmessage = (event) => {
@@ -29,6 +32,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
           this._resetBuffer();
           this._phase = 0;
           this._prevSample = 0;
+          this._hpPrevX = 0;
+          this._hpPrevY = 0;
           this.port.postMessage({ type: 'level', rms: 0 });
         }
       } else if (data.type === 'flush') {
@@ -47,7 +52,10 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 
   _pushSample(sample) {
     const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
-    this._sumSquares += clamped * clamped;
+    const hp = PcmCaptureProcessor.HP_ALPHA * (this._hpPrevY + clamped - this._hpPrevX);
+    this._hpPrevX = clamped;
+    this._hpPrevY = hp;
+    this._sumSquares += hp * hp;
     this._buffer[this._bufferIndex++] =
       clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
 

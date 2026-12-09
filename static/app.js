@@ -37,10 +37,15 @@ export function appendTranscriptChunk(existing, delta) {
 /**
  * Derive status banner and primary call button copy/state from session flags.
  *
- * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean }} flags
+ * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean, isBargeInActive?: boolean }} flags
  * @returns {{ state: string, statusText: string, buttonLabel: string, buttonHint: string, showStopIcon: boolean }}
  */
-export function deriveUiStatus({ sessionState, isPlaying = false, isSearching = false }) {
+export function deriveUiStatus({
+  sessionState,
+  isPlaying = false,
+  isSearching = false,
+  isBargeInActive = false,
+}) {
   if (sessionState === 'connecting') {
     return {
       state: 'connecting',
@@ -69,7 +74,7 @@ export function deriveUiStatus({ sessionState, isPlaying = false, isSearching = 
         showStopIcon: true,
       };
     }
-    if (isPlaying) {
+    if (isPlaying && !isBargeInActive) {
       return {
         state: 'speaking',
         statusText: 'Trợ lý đang trả lời...',
@@ -170,6 +175,7 @@ export function initApp() {
   let sessionState = 'idle'; // 'idle' | 'connecting' | 'active' | 'stopping'
   let isPlaying = false;
   let isSearching = false;
+  let isBargeInActive = false;
   let ws = null;
   let stopPromise = null;
   let subtitleState = {
@@ -186,13 +192,20 @@ export function initApp() {
     },
     onInputLevel(rms) {
       const scaled =
-        sessionState === 'active' && !isPlaying && !isSearching
+        sessionState === 'active' && !isSearching && (!isPlaying || isBargeInActive)
           ? Math.min(1, Math.max(0, rms * 6))
           : 0;
       els.callBtn.style.setProperty('--level', scaled.toFixed(3));
     },
     onPlaybackStateChange(playing) {
       isPlaying = Boolean(playing);
+      if (!isPlaying) {
+        isBargeInActive = false;
+      }
+      syncUi();
+    },
+    onBargeInStateChange(active) {
+      isBargeInActive = Boolean(active);
       syncUi();
     },
     onError(err) {
@@ -214,7 +227,7 @@ export function initApp() {
   }
 
   function syncUi() {
-    const status = deriveUiStatus({ sessionState, isPlaying, isSearching });
+    const status = deriveUiStatus({ sessionState, isPlaying, isSearching, isBargeInActive });
     els.statusBanner.dataset.state = status.state;
     els.statusText.textContent = status.statusText;
 
@@ -230,7 +243,7 @@ export function initApp() {
       els.iconStop.hidden = !status.showStopIcon;
     }
 
-    if (sessionState !== 'active' || isPlaying || isSearching) {
+    if (sessionState !== 'active' || isSearching || (isPlaying && !isBargeInActive)) {
       els.callBtn.style.setProperty('--level', '0');
     }
   }
@@ -332,12 +345,16 @@ export function initApp() {
         break;
       case 'interrupted':
         isSearching = false;
+        isBargeInActive = false;
         audioEngine.interruptPlayback();
         endAssistantTurn();
         syncUi();
         break;
       case 'turn_complete':
         isSearching = false;
+        if (!isPlaying) {
+          isBargeInActive = false;
+        }
         endAssistantTurn();
         syncUi();
         break;
@@ -368,6 +385,7 @@ export function initApp() {
     hideNotice();
     isSearching = false;
     isPlaying = false;
+    isBargeInActive = false;
     sessionState = 'connecting';
     syncUi();
 
@@ -475,6 +493,7 @@ export function initApp() {
       endAssistantTurn();
       isSearching = false;
       isPlaying = false;
+      isBargeInActive = false;
       sessionState = 'idle';
       syncUi();
     })();

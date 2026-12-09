@@ -1,0 +1,150 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  appendTranscriptChunk,
+  deriveUiStatus,
+  updateSubtitleState,
+  formatMicErrorMessage,
+} from '../../static/app.js';
+
+test('deriveUiStatus handles idle, connecting, stopping, and active states including barge-in', () => {
+  assert.deepEqual(deriveUiStatus({ sessionState: 'idle' }), {
+    state: 'idle',
+    statusText: 'Sẵn sàng nói chuyện',
+    buttonLabel: 'Bấm để nói',
+    buttonHint: 'Chạm 1 lần để bắt đầu',
+    showStopIcon: false,
+  });
+
+  assert.deepEqual(deriveUiStatus({ sessionState: 'connecting' }), {
+    state: 'connecting',
+    statusText: 'Đang kết nối...',
+    buttonLabel: 'Hủy kết nối',
+    buttonHint: 'Vui lòng chờ một chút',
+    showStopIcon: true,
+  });
+
+  assert.deepEqual(deriveUiStatus({ sessionState: 'stopping' }), {
+    state: 'stopping',
+    statusText: 'Đang tắt...',
+    buttonLabel: 'Đang tắt...',
+    buttonHint: 'Vui lòng chờ...',
+    showStopIcon: true,
+  });
+
+  const listeningExpected = {
+    state: 'listening',
+    statusText: 'Đang nghe bạn nói...',
+    buttonLabel: 'Bấm để dừng',
+    buttonHint: 'Nói tự nhiên, chạm để dừng',
+    showStopIcon: true,
+  };
+
+  assert.deepEqual(
+    deriveUiStatus({ sessionState: 'active', isPlaying: false, isSearching: false }),
+    listeningExpected,
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({ sessionState: 'active', isPlaying: true, isSearching: true, isBargeInActive: true }),
+    {
+      state: 'searching',
+      statusText: 'Đang tra cứu thông tin...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Chạm 1 lần để kết thúc',
+      showStopIcon: true,
+    },
+  );
+
+  const speakingExpected = {
+    state: 'speaking',
+    statusText: 'Trợ lý đang trả lời...',
+    buttonLabel: 'Bấm để dừng',
+    buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
+    showStopIcon: true,
+  };
+
+  // Backward-compatible 3-field call
+  assert.deepEqual(
+    deriveUiStatus({ sessionState: 'active', isPlaying: true, isSearching: false }),
+    speakingExpected,
+  );
+
+  // Explicit isBargeInActive: false
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: true,
+      isSearching: false,
+      isBargeInActive: false,
+    }),
+    speakingExpected,
+  );
+
+  // Active barge-in during playback switches UI immediately to listening
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: true,
+      isSearching: false,
+      isBargeInActive: true,
+    }),
+    listeningExpected,
+  );
+});
+
+test('appendTranscriptChunk handles empty inputs, leading whitespace, double spaces, and sub-word chunks', () => {
+  assert.equal(appendTranscriptChunk(null, undefined), '');
+  assert.equal(appendTranscriptChunk('Xin chào', ''), 'Xin chào');
+  assert.equal(appendTranscriptChunk('', '   Xin chào'), 'Xin chào');
+  assert.equal(appendTranscriptChunk('Xin chào ', '   bạn'), 'Xin chào bạn');
+  assert.equal(appendTranscriptChunk('Xin ', 'chào'), 'Xin chào');
+  assert.equal(appendTranscriptChunk('trợ', ' lý'), 'trợ lý');
+});
+
+test('updateSubtitleState manages turn boundaries and transcript source precedence', () => {
+  const initial = {
+    assistantTurnActive: false,
+    usesOutputTranscript: false,
+    subtitleText: 'Câu trả lời cũ',
+  };
+
+  // Empty or non-string delta returns exact state reference
+  assert.equal(updateSubtitleState(initial, '', 'output_transcript'), initial);
+  assert.equal(updateSubtitleState(initial, null, 'text_delta'), initial);
+
+  // New turn resets old subtitle text
+  const turnStart = updateSubtitleState(initial, '  Chào bạn', 'text_delta');
+  assert.deepEqual(turnStart, {
+    assistantTurnActive: true,
+    usesOutputTranscript: false,
+    subtitleText: 'Chào bạn',
+  });
+
+  // Output transcript upgrades usesOutputTranscript and appends
+  const upgraded = updateSubtitleState(turnStart, ' hôm nay', 'output_transcript');
+  assert.deepEqual(upgraded, {
+    assistantTurnActive: true,
+    usesOutputTranscript: true,
+    subtitleText: 'Chào bạn hôm nay',
+  });
+
+  // Subsequent text_delta is ignored once output_transcript is active in the turn
+  assert.equal(updateSubtitleState(upgraded, ' (ignored)', 'text_delta'), upgraded);
+});
+
+test('formatMicErrorMessage maps browser media errors to clear Vietnamese guidance', () => {
+  assert.match(
+    formatMicErrorMessage(new Error('Microphone capture requires navigator.mediaDevices.getUserMedia')),
+    /HTTPS hoặc localhost/,
+  );
+  assert.match(formatMicErrorMessage({ name: 'NotAllowedError', message: 'denied' }), /Cho phép/);
+  assert.match(formatMicErrorMessage({ name: 'PermissionDeniedError' }), /Cho phép/);
+  assert.match(formatMicErrorMessage({ name: 'NotFoundError' }), /Không thấy micro/);
+  assert.match(formatMicErrorMessage({ name: 'DevicesNotFoundError' }), /Không thấy micro/);
+  assert.match(formatMicErrorMessage({ name: 'NotReadableError' }), /ứng dụng khác/);
+  assert.match(formatMicErrorMessage({ name: 'TrackStartError' }), /ứng dụng khác/);
+  assert.match(formatMicErrorMessage(new Error('Unknown failure')), /Chưa mở được micro/);
+  assert.match(formatMicErrorMessage(null), /Chưa mở được micro/);
+});
