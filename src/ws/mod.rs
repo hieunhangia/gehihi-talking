@@ -1,3 +1,5 @@
+pub mod session_state;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -13,16 +15,17 @@ use chrono::{DateTime, Local};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::AppState;
 use crate::gemini::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
-use crate::gemini::protocol::{
-    FunctionCall, FunctionResponsePayload, GeminiEvent, WEB_SEARCH_TOOL_NAME,
+use crate::gemini::protocol::{FunctionCall, FunctionResponsePayload, GeminiEvent, ThinkingLevel};
+use crate::tools::ToolRegistry;
+use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
+use crate::ws::session_state::{
+    GoAwayDecision, ServerActivity, ServerActivityState, SessionState, ToolRunId,
 };
-use crate::tavily::TavilyClient;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,6 +34,12 @@ const CHANNEL_CAPACITY: usize = 64;
 const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_VIDEO_FRAME_BASE64_LEN: usize = MAX_VIDEO_FRAME_BYTES.div_ceil(3) * 4;
 const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RECONNECT_ATTEMPTS: usize = 3;
+const RECONNECT_BACKOFFS: [Duration; MAX_RECONNECT_ATTEMPTS] = [
+    Duration::from_millis(200),
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+];
 
 /// Control messages sent from the browser client to the backend over WebSocket.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -38,6 +47,8 @@ const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub enum ClientControlMessage {
     Start {
         voice: Option<String>,
+        #[serde(default, rename = "cameraActive")]
+        camera_active: bool,
     },
     Text {
         text: String,
@@ -46,6 +57,9 @@ pub enum ClientControlMessage {
         #[serde(rename = "mimeType")]
         mime_type: String,
         data: String,
+    },
+    CameraState {
+        active: bool,
     },
     AudioStreamEnd,
     Stop,
@@ -70,10 +84,16 @@ pub enum ServerEventMessage {
     TextDelta {
         text: String,
     },
-    ToolStatus {
-        status: String,
+    Activity {
+        state: ServerActivityState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    ToolError {
         tool: String,
-        query: Option<String>,
+        message: String,
     },
     Interrupted,
     TurnComplete,
@@ -87,7 +107,10 @@ pub enum ServerEventMessage {
 }
 
 enum StartWaitOutcome {
-    Start { voice: Option<String> },
+    Start {
+        voice: Option<String>,
+        camera_active: bool,
+    },
     ClientClosed,
     ProtocolError(String),
 }
@@ -100,7 +123,15 @@ enum GeminiCommand {
     },
     AudioStreamEnd,
     Text(String),
-    ToolResponse(Vec<FunctionResponsePayload>),
+    CameraState {
+        active: bool,
+    },
+    ToolFinished {
+        session_gen: u64,
+        run_id: ToolRunId,
+        payload: FunctionResponsePayload,
+        error_notice: Option<String>,
+    },
     Close,
 }
 
@@ -119,51 +150,88 @@ Bạn là trợ lý giọng nói lịch sự, thân thiện. Khi nói tiếng Vi
 ";
 
 /// Build the effective system instruction with current local date/time, camera
-/// guidance, and, when enabled, guidance to call `web_search` for current or uncertain facts.
-pub fn build_effective_system_instruction(
-    web_search_enabled: bool,
+/// guidance (including proactive video & camera ON/OFF state), and any
+/// tool-specific guidance registered in [`ToolRegistry`].
+pub fn build_effective_system_instruction_with_camera(
+    tools: &ToolRegistry,
     now: DateTime<Local>,
+    proactive_video: bool,
+    camera_active: bool,
 ) -> String {
     let timestamp = now.format("%A, %Y-%m-%d %H:%M %:z");
+    let camera_guidance = if camera_active {
+        let mut guidance = String::from(
+            "The user's live camera is currently ON. Combine what is visible in the live video frames with their spoken request to answer naturally and concisely.",
+        );
+        if proactive_video {
+            guidance.push_str(
+                " Proactive video is active: when the user shows an object (such as medicine, a label, a bill, food, or text) or a clear visual change occurs that warrants help, gently and concisely offer assistance aloud in natural spoken language without waiting to be asked. Stay quiet during static or uneventful frames so as not to overwhelm the user.",
+            );
+        }
+        guidance.push_str(
+            " If the most recent video frame shows a dark screen labeled \"CAMERA OFF\", the user has turned off their camera and you can no longer see them or their surroundings—do NOT describe earlier frames as if you currently see them.",
+        );
+        guidance
+    } else {
+        "The user's camera is currently OFF. Do NOT initiate proactive visual comments and do NOT describe earlier frames as if you currently see them. If the user asks you to look at something or what you see right now, politely invite them to turn on the camera. (If a dark screen labeled \"CAMERA OFF\" arrives, it confirms the camera is off.)"
+            .to_string()
+    };
+
     let mut sections = vec![
         BASE_SYSTEM_INSTRUCTION.to_string(),
         format!("Current local date and time: {timestamp}."),
-        "When the user shares live camera frames, combine what is visible in the frames with their spoken request to answer naturally and concisely. If the most recent video frame shows a dark screen labeled \"CAMERA OFF\", the user has turned off their camera and you can no longer see them or their surroundings—do NOT describe earlier frames as if you currently see them; if asked what you see right now, clearly state that the camera is currently off and invite them to turn it back on, and resume describing live visuals once normal camera frames arrive again. If they ask you to look at something while no camera frames have been received, politely ask them to turn on the camera."
-            .to_string(),
+        camera_guidance,
     ];
 
-    if web_search_enabled {
-        sections.push(format!(
-            "You have access to the `{WEB_SEARCH_TOOL_NAME}` tool. You MUST call `{WEB_SEARCH_TOOL_NAME}` for any question requiring current or real-time information (weather, news, dates, prices, events, schedules) OR whenever you are uncertain or lack verified knowledge, rather than guessing or declining to check. After receiving search results, answer concisely in natural spoken language without reading raw URLs aloud."
-        ));
+    for instruction in tools.system_instructions() {
+        if !instruction.trim().is_empty() {
+            sections.push(instruction.to_string());
+        }
     }
 
     sections.join("\n\n")
 }
 
+/// Build the effective system instruction with current local date/time, camera
+/// guidance, and any tool-specific guidance registered in [`ToolRegistry`].
+pub fn build_effective_system_instruction(tools: &ToolRegistry, now: DateTime<Local>) -> String {
+    build_effective_system_instruction_with_camera(tools, now, true, false)
+}
+
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
-    let voice = match tokio::time::timeout(START_TIMEOUT, wait_for_start(&mut socket)).await {
-        Ok(StartWaitOutcome::Start { voice }) => voice,
-        Ok(StartWaitOutcome::ClientClosed) => return,
-        Ok(StartWaitOutcome::ProtocolError(message)) => {
-            let _ = send_error_and_close(&mut socket, &message).await;
-            return;
-        }
-        Err(_) => {
-            let _ =
-                send_error_and_close(&mut socket, "Timed out waiting for 'start' control message")
-                    .await;
-            return;
-        }
-    };
+    let (voice, camera_active) =
+        match tokio::time::timeout(START_TIMEOUT, wait_for_start(&mut socket)).await {
+            Ok(StartWaitOutcome::Start {
+                voice,
+                camera_active,
+            }) => (voice, camera_active),
+            Ok(StartWaitOutcome::ClientClosed) => return,
+            Ok(StartWaitOutcome::ProtocolError(message)) => {
+                let _ = send_error_and_close(&mut socket, &message).await;
+                return;
+            }
+            Err(_) => {
+                let _ = send_error_and_close(
+                    &mut socket,
+                    "Timed out waiting for 'start' control message",
+                )
+                .await;
+                return;
+            }
+        };
 
     let mut session_cfg = GeminiSessionConfig::from(&state.config);
     if let Some(v) = voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         session_cfg.voice = v.to_string();
     }
 
-    session_cfg.system_instruction =
-        build_effective_system_instruction(session_cfg.enable_web_search, Local::now());
+    session_cfg.tool_declarations = state.tools.declarations();
+    session_cfg.system_instruction = build_effective_system_instruction_with_camera(
+        &state.tools,
+        Local::now(),
+        session_cfg.proactive_video,
+        camera_active,
+    );
 
     let (mut gemini_tx, gemini_rx) = match client::connect_session(&session_cfg).await {
         Ok(session) => session,
@@ -178,7 +246,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let ready_msg = ServerEventMessage::Ready {
         model: session_cfg.model.clone(),
         voice: session_cfg.voice.clone(),
-        web_search_enabled: session_cfg.enable_web_search,
+        web_search_enabled: state.tools.contains(WEB_SEARCH_TOOL_NAME),
     };
     if send_server_event(&mut socket, &ready_msg).await.is_err() {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
@@ -191,18 +259,16 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let (gemini_cmd_tx, gemini_cmd_rx) = mpsc::channel::<GeminiCommand>(CHANNEL_CAPACITY);
     let (ws_out_tx, ws_out_rx) = mpsc::channel::<Message>(CHANNEL_CAPACITY);
 
-    let gemini_writer_handle = tokio::spawn(run_gemini_writer_loop(
-        gemini_tx,
-        gemini_cmd_rx,
-        shutdown_tx.clone(),
-    ));
     let ws_writer_handle = tokio::spawn(run_ws_writer_loop(ws_tx, ws_out_rx, shutdown_tx.clone()));
-
-    let outbound_handle = tokio::spawn(run_outbound_loop(
+    let session_handle = tokio::spawn(run_gemini_session_loop(
+        gemini_tx,
         gemini_rx,
-        ws_out_tx.clone(),
+        session_cfg,
+        camera_active,
+        gemini_cmd_rx,
         gemini_cmd_tx.clone(),
-        state.tavily.clone(),
+        ws_out_tx.clone(),
+        state.tools.clone(),
         shutdown_tx.clone(),
         shutdown_rx.clone(),
     ));
@@ -213,13 +279,11 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         shutdown_rx,
     ));
 
-    let _ = tokio::join!(inbound_handle, outbound_handle);
+    let _ = tokio::join!(inbound_handle, session_handle);
 
-    let _ = gemini_cmd_tx.try_send(GeminiCommand::Close);
     drop(gemini_cmd_tx);
     drop(ws_out_tx);
 
-    let _ = gemini_writer_handle.await;
     let _ = ws_writer_handle.await;
 }
 
@@ -239,8 +303,14 @@ async fn wait_for_start(socket: &mut WebSocket) -> StartWaitOutcome {
             }
             Some(Ok(Message::Text(text))) => {
                 match serde_json::from_str::<ClientControlMessage>(&text) {
-                    Ok(ClientControlMessage::Start { voice }) => {
-                        return StartWaitOutcome::Start { voice };
+                    Ok(ClientControlMessage::Start {
+                        voice,
+                        camera_active,
+                    }) => {
+                        return StartWaitOutcome::Start {
+                            voice,
+                            camera_active,
+                        };
                     }
                     Ok(_) => {
                         return StartWaitOutcome::ProtocolError(
@@ -258,57 +328,512 @@ async fn wait_for_start(socket: &mut WebSocket) -> StartWaitOutcome {
     }
 }
 
-async fn run_gemini_writer_loop(
-    mut gemini_tx: GeminiSender,
-    mut cmd_rx: mpsc::Receiver<GeminiCommand>,
-    shutdown_tx: watch::Sender<bool>,
+enum ReconnectOutcome {
+    Reconnected((GeminiSender, GeminiReceiver)),
+    Shutdown,
+}
+
+async fn send_ws_event(ws_out_tx: &mpsc::Sender<Message>, event: &ServerEventMessage) -> bool {
+    match serde_json::to_string(event) {
+        Ok(payload) => ws_out_tx.send(Message::Text(payload.into())).await.is_ok(),
+        Err(_) => true,
+    }
+}
+
+async fn send_upstream_error_and_shutdown(
+    ws_out_tx: &mpsc::Sender<Message>,
+    shutdown_tx: &watch::Sender<bool>,
 ) {
-    while let Some(cmd) = cmd_rx.recv().await {
-        let result = match cmd {
-            GeminiCommand::AudioPcm(pcm) => {
-                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_audio_pcm(&pcm)).await
+    let err_msg = ServerEventMessage::Error {
+        message: "Upstream Gemini session error".to_string(),
+    };
+    let _ = send_ws_event(ws_out_tx, &err_msg).await;
+    let _ = shutdown_tx.send(true);
+}
+
+fn activity_event(activity: ServerActivity) -> ServerEventMessage {
+    ServerEventMessage::Activity {
+        state: activity.state,
+        tool: activity.tool,
+        label: activity.label,
+    }
+}
+
+async fn flush_activity_update(
+    session_state: &mut SessionState,
+    ws_out_tx: &mpsc::Sender<Message>,
+) -> bool {
+    if let Some(activity) = session_state.take_activity_update() {
+        return send_ws_event(ws_out_tx, &activity_event(activity)).await;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_upstream_reconnect(
+    mut old_tx: GeminiSender,
+    immediate_first_attempt: bool,
+    session_state: &mut SessionState,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    session_cfg: &mut GeminiSessionConfig,
+    gemini_cmd_rx: &mut mpsc::Receiver<GeminiCommand>,
+    ws_out_tx: &mpsc::Sender<Message>,
+    tools: &Arc<ToolRegistry>,
+    shutdown_tx: &watch::Sender<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> ReconnectOutcome {
+    let Some(handle) = session_state.begin_reconnect() else {
+        let _ = tokio::time::timeout(Duration::from_millis(500), old_tx.close()).await;
+        send_upstream_error_and_shutdown(ws_out_tx, shutdown_tx).await;
+        return ReconnectOutcome::Shutdown;
+    };
+
+    abort_all_tool_handles(tool_handles);
+
+    let _ = tokio::time::timeout(Duration::from_millis(500), old_tx.close()).await;
+
+    if !flush_activity_update(session_state, ws_out_tx).await {
+        let _ = shutdown_tx.send(true);
+        return ReconnectOutcome::Shutdown;
+    }
+
+    for (attempt, backoff) in RECONNECT_BACKOFFS.iter().enumerate() {
+        if attempt > 0 || !immediate_first_attempt {
+            let sleep = tokio::time::sleep(*backoff);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    _ = shutdown_rx.wait_for(|stopped| *stopped) => return ReconnectOutcome::Shutdown,
+                    cmd = gemini_cmd_rx.recv() => {
+                        match cmd {
+                            None | Some(GeminiCommand::Close) => return ReconnectOutcome::Shutdown,
+                            Some(GeminiCommand::CameraState { active }) => {
+                                session_state.set_camera_active(active);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
             }
-            GeminiCommand::VideoFrame {
-                mime_type,
-                base64_data,
-            } => {
-                tokio::time::timeout(
-                    WRITE_TIMEOUT,
-                    gemini_tx.send_video_frame_base64(mime_type, &base64_data),
-                )
-                .await
-            }
-            GeminiCommand::AudioStreamEnd => {
-                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_audio_stream_end()).await
-            }
-            GeminiCommand::Text(text) => {
-                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_text(&text)).await
-            }
-            GeminiCommand::ToolResponse(responses) => {
-                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_tool_response(&responses)).await
-            }
-            GeminiCommand::Close => {
-                let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
-                return;
+        }
+
+        let camera_at_connect = session_state.camera_active();
+        let mut reconnect_cfg = session_cfg.clone();
+        reconnect_cfg.session_resumption_handle = Some(handle.clone());
+        reconnect_cfg.system_instruction = build_effective_system_instruction_with_camera(
+            tools,
+            Local::now(),
+            session_cfg.proactive_video,
+            camera_at_connect,
+        );
+
+        let connect_res = {
+            let connect_fut = client::connect_session(&reconnect_cfg);
+            tokio::pin!(connect_fut);
+            loop {
+                tokio::select! {
+                    res = &mut connect_fut => break res,
+                    _ = shutdown_rx.wait_for(|stopped| *stopped) => return ReconnectOutcome::Shutdown,
+                    cmd = gemini_cmd_rx.recv() => {
+                        match cmd {
+                            None | Some(GeminiCommand::Close) => return ReconnectOutcome::Shutdown,
+                            Some(GeminiCommand::CameraState { active }) => {
+                                session_state.set_camera_active(active);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
             }
         };
 
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "Failed to send command to Gemini Live session");
-                let _ = shutdown_tx.send(true);
-                break;
+        match connect_res {
+            Ok((mut new_tx, new_rx)) => {
+                session_cfg.system_instruction = reconnect_cfg.system_instruction;
+                if session_state.camera_active() != camera_at_connect {
+                    let updated_instruction = build_effective_system_instruction_with_camera(
+                        tools,
+                        Local::now(),
+                        session_cfg.proactive_video,
+                        session_state.camera_active(),
+                    );
+                    let _ = tokio::time::timeout(
+                        WRITE_TIMEOUT,
+                        new_tx.send_context_update(Some(&updated_instruction), None),
+                    )
+                    .await;
+                    session_cfg.system_instruction = updated_instruction;
+                }
+
+                session_state.finish_reconnect();
+                if !flush_activity_update(session_state, ws_out_tx).await {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), new_tx.close()).await;
+                    let _ = shutdown_tx.send(true);
+                    return ReconnectOutcome::Shutdown;
+                }
+
+                return ReconnectOutcome::Reconnected((new_tx, new_rx));
             }
-            Err(_) => {
-                tracing::debug!("Timed out sending command to Gemini Live session");
-                let _ = shutdown_tx.send(true);
-                break;
+            Err(err) => {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    error = %err,
+                    "Failed to resume Gemini Live session"
+                );
             }
         }
     }
 
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
+    send_upstream_error_and_shutdown(ws_out_tx, shutdown_tx).await;
+    ReconnectOutcome::Shutdown
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|stopped| *stopped).await;
+}
+
+enum LoopStep {
+    Continue,
+    Break,
+    Reconnect {
+        immediate_first_attempt: bool,
+        emit_error_if_unresumable: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_gemini_session_loop(
+    gemini_tx: GeminiSender,
+    mut gemini_rx: GeminiReceiver,
+    mut session_cfg: GeminiSessionConfig,
+    camera_active: bool,
+    mut gemini_cmd_rx: mpsc::Receiver<GeminiCommand>,
+    gemini_cmd_tx: mpsc::Sender<GeminiCommand>,
+    ws_out_tx: mpsc::Sender<Message>,
+    tools: Arc<ToolRegistry>,
+    shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut gemini_tx = Some(gemini_tx);
+    let mut session_state = SessionState::new(session_cfg.enable_session_resumption, camera_active);
+    let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+
+    loop {
+        let step = tokio::select! {
+            biased;
+            cmd_opt = gemini_cmd_rx.recv() => {
+                match cmd_opt {
+                    None | Some(GeminiCommand::Close) => LoopStep::Break,
+                    Some(cmd) => {
+                        let Some(tx) = gemini_tx.as_mut() else {
+                            break;
+                        };
+                        match cmd {
+                            GeminiCommand::AudioPcm(pcm) => {
+                                handle_upstream_write(
+                                    tokio::time::timeout(WRITE_TIMEOUT, tx.send_audio_pcm(&pcm)).await,
+                                    "Failed to send command to Gemini Live session",
+                                )
+                            }
+                            GeminiCommand::VideoFrame { mime_type, base64_data } => {
+                                handle_upstream_write(
+                                    tokio::time::timeout(
+                                        WRITE_TIMEOUT,
+                                        tx.send_video_frame_base64(mime_type, &base64_data),
+                                    )
+                                    .await,
+                                    "Failed to send command to Gemini Live session",
+                                )
+                            }
+                            GeminiCommand::AudioStreamEnd => {
+                                handle_upstream_write(
+                                    tokio::time::timeout(WRITE_TIMEOUT, tx.send_audio_stream_end()).await,
+                                    "Failed to send command to Gemini Live session",
+                                )
+                            }
+                            GeminiCommand::Text(text) => {
+                                handle_upstream_write(
+                                    tokio::time::timeout(WRITE_TIMEOUT, tx.send_text(&text)).await,
+                                    "Failed to send command to Gemini Live session",
+                                )
+                            }
+                            GeminiCommand::CameraState { active } => {
+                                if !session_state.set_camera_active(active) {
+                                    LoopStep::Continue
+                                } else {
+                                    let new_instruction = build_effective_system_instruction_with_camera(
+                                        &tools,
+                                        Local::now(),
+                                        session_cfg.proactive_video,
+                                        session_state.camera_active(),
+                                    );
+                                    session_cfg.system_instruction = new_instruction.clone();
+                                    handle_upstream_write(
+                                        tokio::time::timeout(
+                                            WRITE_TIMEOUT,
+                                            tx.send_context_update(Some(&new_instruction), None),
+                                        )
+                                        .await,
+                                        "Failed to send command to Gemini Live session",
+                                    )
+                                }
+                            }
+                            GeminiCommand::ToolFinished {
+                                session_gen: resp_gen,
+                                run_id,
+                                payload,
+                                error_notice,
+                            } => {
+                                tool_handles.remove(&run_id);
+                                if !session_state.finish_tool(resp_gen, run_id) {
+                                    LoopStep::Continue
+                                } else {
+                                    let tool_name = payload.name.clone();
+                                    let write_step = handle_upstream_write(
+                                        tokio::time::timeout(
+                                            WRITE_TIMEOUT,
+                                            tx.send_tool_response(&[payload]),
+                                        )
+                                        .await,
+                                        "Failed to send tool response to Gemini Live session",
+                                    );
+                                    match write_step {
+                                        LoopStep::Continue => {
+                                            if let Some(message) = error_notice
+                                                && !send_ws_event(
+                                                    &ws_out_tx,
+                                                    &ServerEventMessage::ToolError {
+                                                        tool: tool_name,
+                                                        message,
+                                                    },
+                                                )
+                                                .await
+                                            {
+                                                let _ = shutdown_tx.send(true);
+                                                LoopStep::Break
+                                            } else if !flush_activity_update(&mut session_state, &ws_out_tx).await {
+                                                let _ = shutdown_tx.send(true);
+                                                LoopStep::Break
+                                            } else if session_state.should_reconnect_for_go_away() {
+                                                LoopStep::Reconnect {
+                                                    immediate_first_attempt: true,
+                                                    emit_error_if_unresumable: true,
+                                                }
+                                            } else {
+                                                LoopStep::Continue
+                                            }
+                                        }
+                                        other => other,
+                                    }
+                                }
+                            }
+                            GeminiCommand::Close => unreachable!(),
+                        }
+                    }
+                }
+            }
+            _ = wait_for_shutdown(&mut shutdown_rx) => LoopStep::Break,
+            events_res = gemini_rx.next_events() => {
+                match events_res {
+                    Ok(Some(events)) => {
+                        let mut send_failed = false;
+                        for event in events {
+                            match event {
+                                GeminiEvent::SessionResumptionUpdate { new_handle, resumable } => {
+                                    session_state.on_resumption_update(new_handle, resumable);
+                                }
+                                GeminiEvent::GoAway { time_left } => {
+                                    match session_state.on_go_away() {
+                                        GoAwayDecision::DeferReconnect => {}
+                                        GoAwayDecision::ForwardToClient => {
+                                            if !send_ws_event(
+                                                &ws_out_tx,
+                                                &ServerEventMessage::GoAway { time_left },
+                                            )
+                                            .await
+                                            {
+                                                send_failed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                GeminiEvent::InteractionStatus { status } => {
+                                    session_state.on_interaction_status(status);
+                                }
+                                GeminiEvent::AudioChunk { .. }
+                                | GeminiEvent::OutputTranscript { .. }
+                                | GeminiEvent::TextDelta { .. } => {
+                                    session_state.on_model_output();
+                                    if let Some(msg) = map_gemini_event(event)
+                                        && ws_out_tx.send(msg).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                GeminiEvent::Interrupted => {
+                                    session_state.on_interrupted();
+                                    if let Some(msg) = map_gemini_event(GeminiEvent::Interrupted)
+                                        && ws_out_tx.send(msg).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                GeminiEvent::TurnComplete => {
+                                    session_state.on_turn_complete();
+                                    if let Some(msg) = map_gemini_event(GeminiEvent::TurnComplete)
+                                        && ws_out_tx.send(msg).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                GeminiEvent::ToolCall { function_calls } => {
+                                    tool_handles.retain(|_, handle| !handle.is_finished());
+
+                                    for call in function_calls {
+                                        let label = tools.busy_status_text(&call.name).to_string();
+                                        let started = session_state.start_tool(
+                                            call.id.clone(),
+                                            call.name.clone(),
+                                            label,
+                                        );
+                                        if let Some(prev_run_id) = started.replaced_run_id
+                                            && let Some(prev_handle) = tool_handles.remove(&prev_run_id)
+                                        {
+                                            prev_handle.abort();
+                                        }
+                                        let handle = spawn_tool_call(
+                                            call,
+                                            started.run_id,
+                                            tools.clone(),
+                                            gemini_cmd_tx.clone(),
+                                            session_state.session_gen(),
+                                            session_cfg.thinking_level,
+                                        );
+                                        tool_handles.insert(started.run_id, handle);
+                                    }
+                                }
+                                GeminiEvent::ToolCallCancellation { ids } => {
+                                    for run_id in session_state.cancel_tools(&ids) {
+                                        if let Some(handle) = tool_handles.remove(&run_id) {
+                                            handle.abort();
+                                        }
+                                    }
+                                }
+                                other => {
+                                    if let Some(msg) = map_gemini_event(other)
+                                        && ws_out_tx.send(msg).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !send_failed && !flush_activity_update(&mut session_state, &ws_out_tx).await {
+                            send_failed = true;
+                        }
+
+                        if send_failed {
+                            let _ = shutdown_tx.send(true);
+                            LoopStep::Break
+                        } else if session_state.should_reconnect_for_go_away() {
+                            LoopStep::Reconnect {
+                                immediate_first_attempt: true,
+                                emit_error_if_unresumable: true,
+                            }
+                        } else {
+                            LoopStep::Continue
+                        }
+                    }
+                    Ok(None) => LoopStep::Reconnect {
+                        immediate_first_attempt: false,
+                        emit_error_if_unresumable: false,
+                    },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Error receiving from Gemini Live session");
+                        LoopStep::Reconnect {
+                            immediate_first_attempt: false,
+                            emit_error_if_unresumable: true,
+                        }
+                    }
+                }
+            }
+        };
+
+        match step {
+            LoopStep::Continue => {}
+            LoopStep::Break => break,
+            LoopStep::Reconnect {
+                immediate_first_attempt,
+                emit_error_if_unresumable,
+            } => {
+                if session_state.can_reconnect() && !*shutdown_rx.borrow() {
+                    let old_tx = gemini_tx.take().expect("gemini_tx present");
+                    match attempt_upstream_reconnect(
+                        old_tx,
+                        immediate_first_attempt,
+                        &mut session_state,
+                        &mut tool_handles,
+                        &mut session_cfg,
+                        &mut gemini_cmd_rx,
+                        &ws_out_tx,
+                        &tools,
+                        &shutdown_tx,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        ReconnectOutcome::Reconnected((new_tx, new_rx)) => {
+                            gemini_tx = Some(new_tx);
+                            gemini_rx = new_rx;
+                        }
+                        ReconnectOutcome::Shutdown => break,
+                    }
+                } else {
+                    if emit_error_if_unresumable {
+                        send_upstream_error_and_shutdown(&ws_out_tx, &shutdown_tx).await;
+                    } else {
+                        let _ = shutdown_tx.send(true);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    abort_all_tool_handles(&mut tool_handles);
+    if let Some(mut tx) = gemini_tx {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, tx.close()).await;
+    }
+}
+
+fn handle_upstream_write<E: std::fmt::Display>(
+    res: Result<Result<(), E>, tokio::time::error::Elapsed>,
+    err_context: &str,
+) -> LoopStep {
+    match res {
+        Ok(Ok(())) => LoopStep::Continue,
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "{err_context}");
+            LoopStep::Reconnect {
+                immediate_first_attempt: false,
+                emit_error_if_unresumable: true,
+            }
+        }
+        Err(_) => {
+            tracing::debug!("Timed out sending command to Gemini Live session");
+            LoopStep::Reconnect {
+                immediate_first_attempt: false,
+                emit_error_if_unresumable: true,
+            }
+        }
+    }
 }
 
 async fn run_ws_writer_loop(
@@ -339,202 +864,43 @@ async fn run_ws_writer_loop(
     .await;
 }
 
-async fn run_outbound_loop(
-    mut gemini_rx: GeminiReceiver,
-    ws_out_tx: mpsc::Sender<Message>,
-    gemini_cmd_tx: mpsc::Sender<GeminiCommand>,
-    tavily: Option<TavilyClient>,
-    shutdown_tx: watch::Sender<bool>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut in_flight_tools: HashMap<String, JoinHandle<()>> = HashMap::new();
-    let mut untracked_tools: Vec<JoinHandle<()>> = Vec::new();
-
-    loop {
-        let events_res = tokio::select! {
-            _ = shutdown_rx.wait_for(|stopped| *stopped) => break,
-            res = gemini_rx.next_events() => res,
-        };
-
-        match events_res {
-            Ok(Some(events)) => {
-                for event in events {
-                    match event {
-                        GeminiEvent::ToolCall { function_calls } => {
-                            in_flight_tools.retain(|_, handle| !handle.is_finished());
-                            untracked_tools.retain(|handle| !handle.is_finished());
-
-                            for call in function_calls {
-                                let call_id = call.id.clone();
-                                let handle = spawn_tool_call(
-                                    call,
-                                    tavily.clone(),
-                                    ws_out_tx.clone(),
-                                    gemini_cmd_tx.clone(),
-                                );
-
-                                if let Some(id) = call_id {
-                                    if let Some(prev) = in_flight_tools.insert(id, handle) {
-                                        prev.abort();
-                                    }
-                                } else {
-                                    untracked_tools.push(handle);
-                                }
-                            }
-                        }
-                        GeminiEvent::ToolCallCancellation { ids } => {
-                            for id in ids {
-                                if let Some(handle) = in_flight_tools.remove(&id) {
-                                    handle.abort();
-                                }
-                            }
-                        }
-                        other => {
-                            if let Some(msg) = map_gemini_event(other)
-                                && ws_out_tx.send(msg).await.is_err()
-                            {
-                                let _ = shutdown_tx.send(true);
-                                abort_all_tools(&mut in_flight_tools, &mut untracked_tools);
-                                return;
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(None) => {
-                let _ = shutdown_tx.send(true);
-                break;
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "Error receiving from Gemini Live session");
-                let err_msg = ServerEventMessage::Error {
-                    message: "Upstream Gemini session error".to_string(),
-                };
-                if let Ok(payload) = serde_json::to_string(&err_msg) {
-                    let _ = ws_out_tx.send(Message::Text(payload.into())).await;
-                }
-                let _ = shutdown_tx.send(true);
-                break;
-            }
-        }
-    }
-
-    abort_all_tools(&mut in_flight_tools, &mut untracked_tools);
-}
-
-fn abort_all_tools(
-    in_flight_tools: &mut HashMap<String, JoinHandle<()>>,
-    untracked_tools: &mut Vec<JoinHandle<()>>,
-) {
-    for (_, handle) in in_flight_tools.drain() {
-        handle.abort();
-    }
-    for handle in untracked_tools.drain(..) {
+fn abort_all_tool_handles(tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>) {
+    for (_, handle) in tool_handles.drain() {
         handle.abort();
     }
 }
 
 fn spawn_tool_call(
     call: FunctionCall,
-    tavily: Option<TavilyClient>,
-    ws_out_tx: mpsc::Sender<Message>,
+    run_id: ToolRunId,
+    tools: Arc<ToolRegistry>,
     gemini_cmd_tx: mpsc::Sender<GeminiCommand>,
+    session_gen: u64,
+    thinking_level: Option<ThinkingLevel>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let response = if call.name == WEB_SEARCH_TOOL_NAME {
-            execute_web_search_call(&call, tavily.as_ref(), &ws_out_tx).await
+        let scheduling = tools.resolve_scheduling(&call.name, thinking_level);
+        let outcome = tools.execute(&call).await;
+        let error_notice = if outcome.failed {
+            Some(tools.error_notice_text(&call.name).to_string())
         } else {
-            json!({ "error": "Unsupported tool" })
+            None
         };
-
         let payload = FunctionResponsePayload {
             id: call.id,
             name: call.name,
-            response,
+            response: outcome.response,
+            scheduling,
         };
         let _ = gemini_cmd_tx
-            .send(GeminiCommand::ToolResponse(vec![payload]))
+            .send(GeminiCommand::ToolFinished {
+                session_gen,
+                run_id,
+                payload,
+                error_notice,
+            })
             .await;
     })
-}
-
-async fn execute_web_search_call(
-    call: &FunctionCall,
-    tavily: Option<&TavilyClient>,
-    ws_out_tx: &mpsc::Sender<Message>,
-) -> Value {
-    let query = call
-        .args
-        .get("query")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|q| !q.is_empty());
-
-    let Some(query) = query else {
-        send_tool_status(ws_out_tx, "error", WEB_SEARCH_TOOL_NAME, None).await;
-        return json!({ "error": "Missing or empty 'query' argument" });
-    };
-
-    let Some(client) = tavily else {
-        send_tool_status(
-            ws_out_tx,
-            "error",
-            WEB_SEARCH_TOOL_NAME,
-            Some(query.to_string()),
-        )
-        .await;
-        return json!({ "error": "Web search is not configured" });
-    };
-
-    send_tool_status(
-        ws_out_tx,
-        "searching",
-        WEB_SEARCH_TOOL_NAME,
-        Some(query.to_string()),
-    )
-    .await;
-
-    match client.search(query).await {
-        Ok(res) => {
-            send_tool_status(
-                ws_out_tx,
-                "done",
-                WEB_SEARCH_TOOL_NAME,
-                Some(query.to_string()),
-            )
-            .await;
-            serde_json::to_value(res).unwrap_or_else(
-                |err| json!({ "error": format!("Failed to serialize search results: {err}") }),
-            )
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "Tavily web search failed");
-            send_tool_status(
-                ws_out_tx,
-                "error",
-                WEB_SEARCH_TOOL_NAME,
-                Some(query.to_string()),
-            )
-            .await;
-            json!({ "error": format!("Web search failed: {err}") })
-        }
-    }
-}
-
-async fn send_tool_status(
-    ws_out_tx: &mpsc::Sender<Message>,
-    status: &str,
-    tool: &str,
-    query: Option<String>,
-) {
-    let event = ServerEventMessage::ToolStatus {
-        status: status.to_string(),
-        tool: tool.to_string(),
-        query,
-    };
-    if let Ok(payload) = serde_json::to_string(&event) {
-        let _ = ws_out_tx.send(Message::Text(payload.into())).await;
-    }
 }
 
 async fn run_inbound_loop(
@@ -551,11 +917,13 @@ async fn run_inbound_loop(
 
         match msg_opt {
             None | Some(Ok(Message::Close(_))) => {
+                let _ = gemini_cmd_tx.try_send(GeminiCommand::Close);
                 let _ = shutdown_tx.send(true);
                 break;
             }
             Some(Err(err)) => {
                 tracing::debug!("Browser WebSocket receive error: {err}");
+                let _ = gemini_cmd_tx.try_send(GeminiCommand::Close);
                 let _ = shutdown_tx.send(true);
                 break;
             }
@@ -609,6 +977,16 @@ async fn run_inbound_loop(
                             }
                         }
                     }
+                    Ok(ClientControlMessage::CameraState { active }) => {
+                        if gemini_cmd_tx
+                            .send(GeminiCommand::CameraState { active })
+                            .await
+                            .is_err()
+                        {
+                            let _ = shutdown_tx.send(true);
+                            break;
+                        }
+                    }
                     Ok(ClientControlMessage::AudioStreamEnd) => {
                         if gemini_cmd_tx
                             .send(GeminiCommand::AudioStreamEnd)
@@ -620,6 +998,7 @@ async fn run_inbound_loop(
                         }
                     }
                     Ok(ClientControlMessage::Stop) => {
+                        let _ = gemini_cmd_tx.try_send(GeminiCommand::Close);
                         let _ = shutdown_tx.send(true);
                         break;
                     }
@@ -698,8 +1077,10 @@ fn map_gemini_event(event: GeminiEvent) -> Option<Message> {
         GeminiEvent::TurnComplete => ServerEventMessage::TurnComplete,
         GeminiEvent::GoAway { time_left } => ServerEventMessage::GoAway { time_left },
         GeminiEvent::SetupComplete
+        | GeminiEvent::InteractionStatus { .. }
         | GeminiEvent::ToolCall { .. }
-        | GeminiEvent::ToolCallCancellation { .. } => return None,
+        | GeminiEvent::ToolCallCancellation { .. }
+        | GeminiEvent::SessionResumptionUpdate { .. } => return None,
     };
 
     serde_json::to_string(&server_event)
@@ -761,6 +1142,10 @@ mod tests {
             server_addr: "127.0.0.1:0".parse().unwrap(),
             tavily_api_key: tavily_api_key.map(ToOwned::to_owned),
             tavily_api_url,
+            gemini_language_code: None,
+            gemini_thinking_level: None,
+            gemini_proactive_video: true,
+            gemini_session_resumption: true,
         }
     }
 
@@ -780,17 +1165,25 @@ mod tests {
     }
 
     #[test]
-    fn build_effective_system_instruction_injects_time_and_conditional_search_guidance() {
+    fn build_effective_system_instruction_injects_time_and_conditional_tool_guidance() {
         let fixed_now = Local.with_ymd_and_hms(2026, 12, 9, 14, 30, 0).unwrap();
 
-        let with_search = build_effective_system_instruction(true, fixed_now);
+        let with_search_cfg = test_app_config(
+            "wss://example.com/ws".to_string(),
+            "secret",
+            Some("tvly-key"),
+            "https://api.tavily.com/search".to_string(),
+        );
+        let with_search_tools = ToolRegistry::from_config(&with_search_cfg).unwrap();
+        let with_search = build_effective_system_instruction(&with_search_tools, fixed_now);
         assert!(with_search.starts_with(BASE_SYSTEM_INSTRUCTION));
         assert!(with_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30"));
         assert!(with_search.contains("CAMERA OFF"));
         assert!(with_search.contains("web_search"));
         assert!(with_search.contains("MUST call"));
 
-        let without_search = build_effective_system_instruction(false, fixed_now);
+        let without_search_tools = ToolRegistry::new();
+        let without_search = build_effective_system_instruction(&without_search_tools, fixed_now);
         assert!(without_search.starts_with(BASE_SYSTEM_INSTRUCTION));
         assert!(
             without_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30")
@@ -1242,6 +1635,7 @@ mod tests {
             let func_resp = &tool_resp_json["toolResponse"]["functionResponses"][0];
             assert_eq!(func_resp["id"], json!("call-tokyo-1"));
             assert_eq!(func_resp["name"], json!("web_search"));
+            assert_eq!(func_resp["scheduling"], json!("WHEN_IDLE"));
             assert_eq!(
                 func_resp["response"]["answer"],
                 json!("It is sunny and 22C in Tokyo.")
@@ -1296,11 +1690,11 @@ mod tests {
             }
         );
 
-        // Expect tool_status searching, then tool_status done.
+        // Expect Activity(ToolRunning), then Activity(Idle).
         let searching_frame = client_ws
             .next()
             .await
-            .expect("searching status")
+            .expect("searching activity")
             .expect("valid frame");
         let searching_ev: ServerEventMessage = match searching_frame {
             TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("searching json"),
@@ -1308,28 +1702,28 @@ mod tests {
         };
         assert_eq!(
             searching_ev,
-            ServerEventMessage::ToolStatus {
-                status: "searching".to_string(),
-                tool: "web_search".to_string(),
-                query: Some("weather in Tokyo today".to_string()),
+            ServerEventMessage::Activity {
+                state: ServerActivityState::ToolRunning,
+                tool: Some("web_search".to_string()),
+                label: Some("Đang tra cứu thông tin...".to_string()),
             }
         );
 
         let done_frame = client_ws
             .next()
             .await
-            .expect("done status")
+            .expect("idle activity")
             .expect("valid frame");
         let done_ev: ServerEventMessage = match done_frame {
-            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("done json"),
-            other => panic!("expected text done frame, got {other:?}"),
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("idle json"),
+            other => panic!("expected text idle frame, got {other:?}"),
         };
         assert_eq!(
             done_ev,
-            ServerEventMessage::ToolStatus {
-                status: "done".to_string(),
-                tool: "web_search".to_string(),
-                query: Some("weather in Tokyo today".to_string()),
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Idle,
+                tool: None,
+                label: None,
             }
         );
 
@@ -1729,6 +2123,1089 @@ mod tests {
         let _ = good_client.next().await;
 
         mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_seamless_session_resumption_on_go_away() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            // Connection #1
+            let (stream1, _) = mock_listener.accept().await.expect("accept conn 1");
+            let mut ws1 = tokio_tungstenite::accept_async(stream1)
+                .await
+                .expect("handshake conn 1");
+
+            let _setup1 = ws1.next().await.expect("setup 1").expect("valid frame");
+            ws1.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 1");
+
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "sessionResumptionUpdate": {
+                        "newHandle": "resume-tok-1",
+                        "resumable": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send sessionResumptionUpdate 1");
+
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "goAway": {
+                        "timeLeft": "30s"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send goAway 1");
+
+            // Wait for proxy to close conn 1 cleanly (or drop).
+            while let Some(Ok(msg)) = ws1.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+
+            // Connection #2
+            let (stream2, _) = mock_listener.accept().await.expect("accept conn 2");
+            let mut ws2 = tokio_tungstenite::accept_async(stream2)
+                .await
+                .expect("handshake conn 2");
+
+            let setup2_frame = ws2.next().await.expect("setup 2").expect("valid frame");
+            let setup2_json: Value = match setup2_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup 2 json"),
+                other => panic!("expected text setup 2 frame, got {other:?}"),
+            };
+            assert_eq!(
+                setup2_json["setup"]["sessionResumption"]["handle"],
+                json!("resume-tok-1")
+            );
+
+            ws2.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 2");
+
+            // Verify subsequent audio and text from the same browser WS reach conn #2.
+            let audio_frame = ws2.next().await.expect("audio frame").expect("valid frame");
+            let audio_json: Value = match audio_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("audio json"),
+                other => panic!("expected text audio frame, got {other:?}"),
+            };
+            assert_eq!(
+                audio_json["realtimeInput"]["audio"]["data"],
+                json!(STANDARD.encode([10_u8, 20, 30, 40]))
+            );
+
+            let text_frame = ws2.next().await.expect("text frame").expect("valid frame");
+            let text_json: Value = match text_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("text json"),
+                other => panic!("expected text turn frame, got {other:?}"),
+            };
+            assert_eq!(
+                text_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!("Still here after resume")
+            );
+
+            while let Some(Ok(msg)) = ws2.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (axum_addr, axum_handle) = spawn_axum_server(test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        ))
+        .await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+        let ready_ev: ServerEventMessage = match ready_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("ready json"),
+            other => panic!("expected text ready frame, got {other:?}"),
+        };
+        assert!(matches!(ready_ev, ServerEventMessage::Ready { .. }));
+
+        let reconnecting_frame = client_ws
+            .next()
+            .await
+            .expect("reconnecting frame")
+            .expect("valid frame");
+        let reconnecting_ev: ServerEventMessage = match reconnecting_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("reconnecting json"),
+            other => panic!("expected text reconnecting frame, got {other:?}"),
+        };
+        assert_eq!(
+            reconnecting_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Reconnecting,
+                tool: None,
+                label: None,
+            }
+        );
+
+        let reconnected_frame = client_ws
+            .next()
+            .await
+            .expect("reconnected frame")
+            .expect("valid frame");
+        let reconnected_ev: ServerEventMessage = match reconnected_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("reconnected json"),
+            other => panic!("expected text reconnected frame, got {other:?}"),
+        };
+        assert_eq!(
+            reconnected_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Idle,
+                tool: None,
+                label: None,
+            }
+        );
+
+        // Send subsequent audio and text over the same browser WS.
+        client_ws
+            .send(TungsteniteMessage::Binary(vec![10, 20, 30, 40].into()))
+            .await
+            .expect("send binary audio");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"text","text":"Still here after resume"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send text");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_seamless_session_resumption_on_unexpected_upstream_close() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            // Connection #1
+            let (stream1, _) = mock_listener.accept().await.expect("accept conn 1");
+            let mut ws1 = tokio_tungstenite::accept_async(stream1)
+                .await
+                .expect("handshake conn 1");
+
+            let _setup1 = ws1.next().await.expect("setup 1").expect("valid frame");
+            ws1.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 1");
+
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "sessionResumptionUpdate": {
+                        "newHandle": "resume-tok-2",
+                        "resumable": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send sessionResumptionUpdate 1");
+
+            // Abruptly close conn #1 without goAway.
+            let _ = ws1.send(TungsteniteMessage::Close(None)).await;
+            drop(ws1);
+
+            // Connection #2
+            let (stream2, _) = mock_listener.accept().await.expect("accept conn 2");
+            let mut ws2 = tokio_tungstenite::accept_async(stream2)
+                .await
+                .expect("handshake conn 2");
+
+            let setup2_frame = ws2.next().await.expect("setup 2").expect("valid frame");
+            let setup2_json: Value = match setup2_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup 2 json"),
+                other => panic!("expected text setup 2 frame, got {other:?}"),
+            };
+            assert_eq!(
+                setup2_json["setup"]["sessionResumption"]["handle"],
+                json!("resume-tok-2")
+            );
+
+            ws2.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 2");
+
+            while let Some(Ok(msg)) = ws2.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (axum_addr, axum_handle) = spawn_axum_server(test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        ))
+        .await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        let reconnecting_frame = client_ws
+            .next()
+            .await
+            .expect("reconnecting frame")
+            .expect("valid frame");
+        let reconnecting_ev: ServerEventMessage = match reconnecting_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("reconnecting json"),
+            other => panic!("expected text reconnecting frame, got {other:?}"),
+        };
+        assert_eq!(
+            reconnecting_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Reconnecting,
+                tool: None,
+                label: None,
+            }
+        );
+
+        let reconnected_frame = client_ws
+            .next()
+            .await
+            .expect("reconnected frame")
+            .expect("valid frame");
+        let reconnected_ev: ServerEventMessage = match reconnected_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("reconnected json"),
+            other => panic!("expected text reconnected frame, got {other:?}"),
+        };
+        assert_eq!(
+            reconnected_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Idle,
+                tool: None,
+                label: None,
+            }
+        );
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_forwards_go_away_when_resumption_disabled() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+
+            let _setup = ws.next().await.expect("setup").expect("valid frame");
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "goAway": {
+                        "timeLeft": "45s"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send goAway");
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        );
+        cfg.gemini_session_resumption = false;
+        let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        let go_away_frame = client_ws
+            .next()
+            .await
+            .expect("go_away frame")
+            .expect("valid frame");
+        let go_away_ev: ServerEventMessage = match go_away_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("go_away json"),
+            other => panic!("expected text go_away frame, got {other:?}"),
+        };
+        assert_eq!(
+            go_away_ev,
+            ServerEventMessage::GoAway {
+                time_left: Some("45s".to_string())
+            }
+        );
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_camera_state_sends_context_update_and_deduplicates() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+
+            let setup_frame = ws.next().await.expect("setup").expect("valid frame");
+            let setup_json: Value = match setup_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup json"),
+                other => panic!("expected text setup frame, got {other:?}"),
+            };
+            let initial_sys = setup_json["setup"]["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .expect("initial systemInstruction");
+            assert!(initial_sys.contains("currently OFF"));
+
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            // 1. Expect first contextUpdate (camera ON with proactive video guidance).
+            let update1_frame = ws.next().await.expect("contextUpdate 1").expect("valid");
+            let update1_json: Value = match update1_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("update1 json"),
+                other => panic!("expected text contextUpdate 1, got {other:?}"),
+            };
+            let update1_text =
+                update1_json["contextUpdate"]["systemInstruction"]["parts"][0]["text"]
+                    .as_str()
+                    .expect("update1 text");
+            assert!(update1_text.contains("currently ON"));
+            assert!(update1_text.contains("Proactive video is active"));
+
+            // 2. Duplicate camera_state(true) must be deduplicated; next frame is camera OFF.
+            let update2_frame = ws.next().await.expect("contextUpdate 2").expect("valid");
+            let update2_json: Value = match update2_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("update2 json"),
+                other => panic!("expected text contextUpdate 2, got {other:?}"),
+            };
+            let update2_text =
+                update2_json["contextUpdate"]["systemInstruction"]["parts"][0]["text"]
+                    .as_str()
+                    .expect("update2 text");
+            assert!(update2_text.contains("currently OFF"));
+
+            // 3. Sentinel text frame to prove no extra contextUpdate was sent.
+            let text_frame = ws.next().await.expect("sentinel text").expect("valid");
+            let text_json: Value = match text_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("text json"),
+                other => panic!("expected text frame, got {other:?}"),
+            };
+            assert_eq!(
+                text_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!("done")
+            );
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (axum_addr, axum_handle) = spawn_axum_server(test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        ))
+        .await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start","cameraActive":false}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        // Send camera_state(true), duplicate camera_state(true), then camera_state(false).
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"camera_state","active":true}"#.to_string().into(),
+            ))
+            .await
+            .expect("send camera_state true #1");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"camera_state","active":true}"#.to_string().into(),
+            ))
+            .await
+            .expect("send camera_state true #2");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"camera_state","active":false}"#.to_string().into(),
+            ))
+            .await
+            .expect("send camera_state false");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"text","text":"done"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send sentinel text");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_forwards_interaction_status_and_omits_scheduling_in_thinking_mode() {
+        let tavily_app = Router::new().route(
+            "/search",
+            post(|| async {
+                Json(json!({
+                    "query": "news today",
+                    "answer": "Quiet day.",
+                    "results": []
+                }))
+            }),
+        );
+        let tavily_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tavily");
+        let tavily_addr = tavily_listener.local_addr().expect("tavily addr");
+        let tavily_handle = tokio::spawn(async move {
+            axum::serve(tavily_listener, tavily_app)
+                .await
+                .expect("serve mock tavily");
+        });
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+
+            let setup_frame = ws.next().await.expect("setup").expect("valid frame");
+            let setup_json: Value = match setup_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup json"),
+                other => panic!("expected text setup frame, got {other:?}"),
+            };
+            assert_eq!(
+                setup_json["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                json!("LOW")
+            );
+
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            // Send interactionStatus IN_PROGRESS, then toolCall, then IDLE.
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "serverContent": {
+                        "interactionStatus": "IN_PROGRESS"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send IN_PROGRESS");
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {
+                                "id": "call-think-1",
+                                "name": "web_search",
+                                "args": { "query": "news today" }
+                            }
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send toolCall");
+
+            let tool_resp_frame = ws
+                .next()
+                .await
+                .expect("toolResponse frame")
+                .expect("valid frame");
+            let tool_resp_json: Value = match tool_resp_frame {
+                TungsteniteMessage::Text(txt) => {
+                    serde_json::from_str(&txt).expect("toolResponse json")
+                }
+                other => panic!("expected text toolResponse frame, got {other:?}"),
+            };
+            let func_resp = &tool_resp_json["toolResponse"]["functionResponses"][0];
+            assert_eq!(func_resp["id"], json!("call-think-1"));
+            assert_eq!(func_resp["name"], json!("web_search"));
+            assert!(
+                func_resp.get("scheduling").is_none(),
+                "scheduling must be omitted when background thinking is enabled"
+            );
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "serverContent": {
+                        "interactionStatus": "IDLE"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send IDLE");
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            Some("tvly-think-key"),
+            format!("http://{tavily_addr}/search"),
+        );
+        cfg.gemini_thinking_level = Some(ThinkingLevel::Low);
+        let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        // Expect Activity sequence: Thinking -> ToolRunning -> Thinking -> Idle.
+        let mut activities = Vec::new();
+        while activities.len() < 4 {
+            let frame = client_ws
+                .next()
+                .await
+                .expect("expected server event")
+                .expect("valid frame");
+            if let TungsteniteMessage::Text(txt) = frame {
+                let ev: ServerEventMessage = serde_json::from_str(&txt).expect("event json");
+                if matches!(ev, ServerEventMessage::Activity { .. }) {
+                    activities.push(ev);
+                }
+            }
+        }
+        assert_eq!(
+            activities,
+            vec![
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::Thinking,
+                    tool: None,
+                    label: None,
+                },
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::ToolRunning,
+                    tool: Some("web_search".to_string()),
+                    label: Some("Đang tra cứu thông tin...".to_string()),
+                },
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::Thinking,
+                    tool: None,
+                    label: None,
+                },
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::Idle,
+                    tool: None,
+                    label: None,
+                },
+            ]
+        );
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        tavily_handle.abort();
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_tool_cancellation_clears_activity_and_drops_result() {
+        let tavily_app = Router::new().route(
+            "/search",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Json(json!({
+                    "query": "slow query",
+                    "answer": "Should be cancelled.",
+                    "results": []
+                }))
+            }),
+        );
+        let tavily_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tavily");
+        let tavily_addr = tavily_listener.local_addr().expect("tavily addr");
+        let tavily_handle = tokio::spawn(async move {
+            axum::serve(tavily_listener, tavily_app)
+                .await
+                .expect("serve mock tavily");
+        });
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let (tool_running_tx, tool_running_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+
+            let _setup = ws.next().await.expect("setup").expect("valid frame");
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {
+                                "id": "call-cancel-1",
+                                "name": "web_search",
+                                "args": { "query": "slow query" }
+                            }
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send toolCall");
+
+            // Wait until the browser has observed Activity(ToolRunning) before cancelling.
+            tool_running_rx.await.expect("tool_running observed");
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "toolCallCancellation": {
+                        "ids": ["call-cancel-1"]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send toolCallCancellation");
+
+            // Ensure no toolResponse arrives even after Tavily's 500ms sleep would have finished.
+            while let Some(Ok(msg)) = ws.next().await {
+                match msg {
+                    TungsteniteMessage::Text(txt) => {
+                        let v: Value = serde_json::from_str(&txt).expect("upstream json");
+                        assert!(
+                            v.get("toolResponse").is_none(),
+                            "cancelled tool must not send toolResponse, got: {v}"
+                        );
+                    }
+                    TungsteniteMessage::Close(_) => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let cfg = test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            Some("tvly-cancel-key"),
+            format!("http://{tavily_addr}/search"),
+        );
+        let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        let running_frame = client_ws
+            .next()
+            .await
+            .expect("running activity")
+            .expect("valid frame");
+        let running_ev: ServerEventMessage = match running_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("running json"),
+            other => panic!("expected text running frame, got {other:?}"),
+        };
+        assert_eq!(
+            running_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::ToolRunning,
+                tool: Some("web_search".to_string()),
+                label: Some("Đang tra cứu thông tin...".to_string()),
+            }
+        );
+
+        let _ = tool_running_tx.send(());
+
+        // Browser should immediately receive Activity(Idle) upon cancellation.
+        let idle_frame = tokio::time::timeout(Duration::from_millis(250), client_ws.next())
+            .await
+            .expect("idle activity should arrive immediately after cancellation")
+            .expect("idle frame")
+            .expect("valid frame");
+        let idle_ev: ServerEventMessage = match idle_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("idle json"),
+            other => panic!("expected text idle frame, got {other:?}"),
+        };
+        assert_eq!(
+            idle_ev,
+            ServerEventMessage::Activity {
+                state: ServerActivityState::Idle,
+                tool: None,
+                label: None,
+            }
+        );
+
+        // Wait past Tavily's 500ms sleep to confirm no late toolResponse or ToolError is sent.
+        tokio::time::sleep(Duration::from_millis(650)).await;
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        tavily_handle.abort();
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_tool_failure_emits_tool_error_and_returns_to_idle() {
+        let tavily_app = Router::new().route(
+            "/search",
+            post(|| async { (axum::http::StatusCode::BAD_GATEWAY, Json(json!({}))) }),
+        );
+        let tavily_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tavily");
+        let tavily_addr = tavily_listener.local_addr().expect("tavily addr");
+        let tavily_handle = tokio::spawn(async move {
+            axum::serve(tavily_listener, tavily_app)
+                .await
+                .expect("serve mock tavily");
+        });
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+
+            let _setup = ws.next().await.expect("setup").expect("valid frame");
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            ws.send(TungsteniteMessage::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [
+                            {
+                                "id": "call-fail-1",
+                                "name": "web_search",
+                                "args": { "query": "failing query" }
+                            }
+                        ]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send toolCall");
+
+            // Gemini must still receive toolResponse containing "error".
+            let tool_resp_frame = ws
+                .next()
+                .await
+                .expect("toolResponse frame")
+                .expect("valid frame");
+            let tool_resp_json: Value = match tool_resp_frame {
+                TungsteniteMessage::Text(txt) => {
+                    serde_json::from_str(&txt).expect("toolResponse json")
+                }
+                other => panic!("expected text toolResponse frame, got {other:?}"),
+            };
+            let func_resp = &tool_resp_json["toolResponse"]["functionResponses"][0];
+            assert_eq!(func_resp["id"], json!("call-fail-1"));
+            assert_eq!(func_resp["name"], json!("web_search"));
+            assert!(
+                func_resp["response"]["error"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Web search failed")),
+                "expected error in toolResponse, got: {func_resp}"
+            );
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            Some("tvly-fail-key"),
+            format!("http://{tavily_addr}/search"),
+        );
+        let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        let mut received = Vec::new();
+        while received.len() < 3 {
+            let frame = client_ws
+                .next()
+                .await
+                .expect("expected server event")
+                .expect("valid frame");
+            if let TungsteniteMessage::Text(txt) = frame {
+                let ev: ServerEventMessage = serde_json::from_str(&txt).expect("event json");
+                received.push(ev);
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::ToolRunning,
+                    tool: Some("web_search".to_string()),
+                    label: Some("Đang tra cứu thông tin...".to_string()),
+                },
+                ServerEventMessage::ToolError {
+                    tool: "web_search".to_string(),
+                    message: "Lúc này chưa tra cứu thêm được thông tin, trợ lý vẫn sẽ trả lời bạn."
+                        .to_string(),
+                },
+                ServerEventMessage::Activity {
+                    state: ServerActivityState::Idle,
+                    tool: None,
+                    label: None,
+                },
+            ]
+        );
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        tavily_handle.abort();
         axum_handle.abort();
     }
 }

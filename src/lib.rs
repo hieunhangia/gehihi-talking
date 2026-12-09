@@ -1,6 +1,7 @@
 pub mod config;
 pub mod gemini;
 pub mod tavily;
+pub mod tools;
 pub mod ws;
 
 use std::sync::Arc;
@@ -17,7 +18,8 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
-use crate::tavily::TavilyClient;
+use crate::tools::ToolRegistry;
+use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
 
 const AVAILABLE_VOICES: &[&str] = &[
     "Aoede", "Charon", "Fenrir", "Kore", "Puck", "Leda", "Orus", "Zephyr",
@@ -25,19 +27,14 @@ const AVAILABLE_VOICES: &[&str] = &[
 
 pub struct AppState {
     pub config: AppConfig,
-    pub tavily: Option<TavilyClient>,
+    pub tools: Arc<ToolRegistry>,
 }
 
 impl AppState {
-    /// Build [`AppState`] from [`AppConfig`], initializing [`TavilyClient`] when configured.
+    /// Build [`AppState`] from [`AppConfig`], initializing the centralized [`ToolRegistry`].
     pub fn new(config: AppConfig) -> Result<Self> {
-        let tavily = config
-            .tavily_api_key
-            .as_deref()
-            .map(|key| TavilyClient::new(key, &config.tavily_api_url))
-            .transpose()?;
-
-        Ok(Self { config, tavily })
+        let tools = Arc::new(ToolRegistry::from_config(&config)?);
+        Ok(Self { config, tools })
     }
 }
 
@@ -87,7 +84,7 @@ async fn config_handler(State(state): State<Arc<AppState>>) -> Json<ConfigRespon
     Json(ConfigResponse {
         model: state.config.gemini_model.clone(),
         default_voice: state.config.gemini_voice.clone(),
-        web_search_available: state.config.web_search_available(),
+        web_search_available: state.tools.contains(WEB_SEARCH_TOOL_NAME),
         voices: AVAILABLE_VOICES,
     })
 }
@@ -109,6 +106,10 @@ mod tests {
             server_addr: "127.0.0.1:0".parse().unwrap(),
             tavily_api_key: tavily_key.map(ToOwned::to_owned),
             tavily_api_url: "https://tavily.example.com/search".to_string(),
+            gemini_language_code: None,
+            gemini_thinking_level: None,
+            gemini_proactive_video: true,
+            gemini_session_resumption: true,
         }
     }
 

@@ -13,8 +13,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 
 use crate::config::AppConfig;
 use crate::gemini::protocol::{
-    AUDIO_STREAM_END_JSON, FunctionResponsePayload, GeminiEvent, build_client_text_message,
-    build_setup_message, build_tool_response_message, encode_realtime_audio_json,
+    AUDIO_STREAM_END_JSON, FunctionDeclaration, FunctionResponsePayload, GeminiEvent, SetupOptions,
+    ThinkingLevel, build_client_text_message, build_context_update_message,
+    build_setup_message_with_options, build_tool_response_message, encode_realtime_audio_json,
     encode_realtime_video_base64_json, encode_realtime_video_json, parse_server_message,
 };
 
@@ -32,19 +33,38 @@ pub struct GeminiSessionConfig {
     pub api_key: String,
     pub model: String,
     pub voice: String,
+    pub language_code: Option<String>,
     pub system_instruction: String,
-    pub enable_web_search: bool,
+    pub tool_declarations: Vec<FunctionDeclaration>,
+    pub thinking_level: Option<ThinkingLevel>,
+    pub proactive_video: bool,
+    pub enable_session_resumption: bool,
+    pub session_resumption_handle: Option<String>,
 }
 
 impl fmt::Debug for GeminiSessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tool_names: Vec<&str> = self
+            .tool_declarations
+            .iter()
+            .map(|decl| decl.name.as_str())
+            .collect();
+        let redacted_handle = self
+            .session_resumption_handle
+            .as_ref()
+            .map(|_| "[REDACTED]");
         f.debug_struct("GeminiSessionConfig")
             .field("ws_url", &self.ws_url)
             .field("api_key", &"[REDACTED]")
             .field("model", &self.model)
             .field("voice", &self.voice)
+            .field("language_code", &self.language_code)
             .field("system_instruction", &self.system_instruction)
-            .field("enable_web_search", &self.enable_web_search)
+            .field("tools", &tool_names)
+            .field("thinking_level", &self.thinking_level)
+            .field("proactive_video", &self.proactive_video)
+            .field("enable_session_resumption", &self.enable_session_resumption)
+            .field("session_resumption_handle", &redacted_handle)
             .finish()
     }
 }
@@ -56,8 +76,13 @@ impl From<&AppConfig> for GeminiSessionConfig {
             api_key: cfg.gemini_api_key.clone(),
             model: cfg.gemini_model.clone(),
             voice: cfg.gemini_voice.clone(),
+            language_code: cfg.gemini_language_code.clone(),
             system_instruction: String::new(),
-            enable_web_search: cfg.web_search_available(),
+            tool_declarations: Vec::new(),
+            thinking_level: cfg.gemini_thinking_level,
+            proactive_video: cfg.gemini_proactive_video,
+            enable_session_resumption: cfg.gemini_session_resumption,
+            session_resumption_handle: None,
         }
     }
 }
@@ -114,6 +139,22 @@ impl GeminiSender {
         responses: &[FunctionResponsePayload],
     ) -> Result<()> {
         let msg = build_tool_response_message(responses);
+        self.send_json(&msg).await
+    }
+
+    /// Send a mid-session `BidiGenerateContentContextUpdate` to update system instruction and/or tools.
+    pub async fn send_context_update(
+        &mut self,
+        system_instruction: Option<&str>,
+        tools: Option<&[FunctionDeclaration]>,
+    ) -> Result<()> {
+        let effective_instruction = system_instruction
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if effective_instruction.is_none() && tools.is_none() {
+            return Ok(());
+        }
+        let msg = build_context_update_message(effective_instruction, tools);
         self.send_json(&msg).await
     }
 
@@ -210,12 +251,17 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
 
     let (mut sink, mut stream) = ws_stream.split();
 
-    let setup_payload = serde_json::to_string(&build_setup_message(
-        &cfg.model,
-        &cfg.voice,
-        &cfg.system_instruction,
-        cfg.enable_web_search,
-    ))
+    let setup_payload = serde_json::to_string(&build_setup_message_with_options(&SetupOptions {
+        model: &cfg.model,
+        voice: &cfg.voice,
+        language_code: cfg.language_code.as_deref(),
+        system_instruction: &cfg.system_instruction,
+        tools: &cfg.tool_declarations,
+        thinking_level: cfg.thinking_level,
+        proactive_video: cfg.proactive_video,
+        enable_session_resumption: cfg.enable_session_resumption,
+        session_resumption_handle: cfg.session_resumption_handle.as_deref(),
+    }))
     .context("Failed to serialize Gemini setup message")?;
 
     tokio::time::timeout(
@@ -311,7 +357,22 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use crate::gemini::protocol::{FunctionCall, WEB_SEARCH_TOOL_NAME};
+    use crate::gemini::protocol::FunctionCall;
+
+    fn sample_tool_declaration() -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: "web_search".to_string(),
+            description: "Search the web".to_string(),
+            parameters: json!({
+                "type": "OBJECT",
+                "properties": {
+                    "query": { "type": "STRING" }
+                },
+                "required": ["query"]
+            }),
+            behavior: None,
+        }
+    }
 
     fn test_config(ws_url: String) -> GeminiSessionConfig {
         GeminiSessionConfig {
@@ -319,8 +380,13 @@ mod tests {
             api_key: "secret-test-api-key".to_string(),
             model: "gemini-4-live".to_string(),
             voice: "Aoede".to_string(),
+            language_code: None,
             system_instruction: "Be brief.".to_string(),
-            enable_web_search: true,
+            tool_declarations: vec![sample_tool_declaration()],
+            thinking_level: None,
+            proactive_video: false,
+            enable_session_resumption: false,
+            session_resumption_handle: None,
         }
     }
 
@@ -334,20 +400,27 @@ mod tests {
             server_addr: "127.0.0.1:3000".parse().unwrap(),
             tavily_api_key: Some("tvly-key".to_string()),
             tavily_api_url: "https://api.tavily.com/search".to_string(),
+            gemini_language_code: Some("vi-VN".to_string()),
+            gemini_thinking_level: Some(ThinkingLevel::Low),
+            gemini_proactive_video: true,
+            gemini_session_resumption: true,
         };
 
-        let session_cfg = GeminiSessionConfig::from(&app_cfg);
+        let mut session_cfg = GeminiSessionConfig::from(&app_cfg);
         assert_eq!(session_cfg.ws_url, "wss://example.com/ws");
         assert_eq!(session_cfg.api_key, "secret-key-abc");
-        assert!(session_cfg.enable_web_search);
+        assert!(session_cfg.tool_declarations.is_empty());
+        assert_eq!(session_cfg.language_code.as_deref(), Some("vi-VN"));
+        assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::Low));
+        assert!(session_cfg.proactive_video);
+        assert!(session_cfg.enable_session_resumption);
+        assert_eq!(session_cfg.session_resumption_handle, None);
 
+        session_cfg.session_resumption_handle = Some("secret-resumption-handle-xyz".to_string());
         let debug_str = format!("{session_cfg:?}");
         assert!(debug_str.contains("[REDACTED]"));
         assert!(!debug_str.contains("secret-key-abc"));
-
-        let mut disabled_cfg = app_cfg.clone();
-        disabled_cfg.tavily_api_key = None;
-        assert!(!GeminiSessionConfig::from(&disabled_cfg).enable_web_search);
+        assert!(!debug_str.contains("secret-resumption-handle-xyz"));
     }
 
     #[tokio::test]
@@ -387,7 +460,7 @@ mod tests {
             );
             assert_eq!(
                 setup_json["setup"]["tools"][0]["functionDeclarations"][0]["name"],
-                json!(WEB_SEARCH_TOOL_NAME)
+                json!("web_search")
             );
 
             // Reply with setupComplete inside a Binary WebSocket frame.
@@ -550,6 +623,7 @@ mod tests {
                 id: Some("call-1".to_string()),
                 name: "web_search".to_string(),
                 response: json!({ "answer": "Sunny" }),
+                scheduling: None,
             }])
             .await
             .expect("send tool response");
@@ -622,7 +696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_session_omits_tools_when_web_search_disabled() {
+    async fn connect_session_omits_tools_when_declarations_empty() {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock ws listener");
@@ -641,7 +715,7 @@ mod tests {
             };
             assert!(
                 setup_json["setup"].get("tools").is_none(),
-                "tools must be omitted when enable_web_search is false"
+                "tools must be omitted when tool_declarations is empty"
             );
 
             ws.send(Message::Text(r#"{"setupComplete":{}}"#.to_string().into()))
@@ -651,10 +725,134 @@ mod tests {
         });
 
         let mut cfg = test_config(format!("ws://{addr}"));
-        cfg.enable_web_search = false;
+        cfg.tool_declarations.clear();
         let (mut sender, _receiver) = connect_session(&cfg)
             .await
-            .expect("connect_session with search disabled");
+            .expect("connect_session with tools disabled");
+        sender.close().await.expect("close sender");
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn connect_session_sends_gemini_4_live_options_and_context_update() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws listener");
+        let addr = listener.local_addr().expect("get local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws handshake");
+
+            let setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
+            let setup_json: Value = match setup_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid setup json"),
+                other => panic!("expected text setup frame, got {other:?}"),
+            };
+
+            assert_eq!(
+                setup_json["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+                json!("HIGH")
+            );
+            assert_eq!(
+                setup_json["setup"]["generationConfig"]["speechConfig"]["languageCode"],
+                json!("vi-VN")
+            );
+            assert_eq!(
+                setup_json["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["voice"],
+                json!("voice_elderly_warm")
+            );
+            assert_eq!(
+                setup_json["setup"]["proactivity"]["proactiveVideo"],
+                json!(true)
+            );
+            assert_eq!(
+                setup_json["setup"]["realtimeInputConfig"]["turnCoverage"],
+                json!("TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO")
+            );
+            assert_eq!(
+                setup_json["setup"]["sessionResumption"]["handle"],
+                json!("resume-handle-42")
+            );
+
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.to_string().into()))
+                .await
+                .expect("send setupComplete");
+
+            let update_frame = ws
+                .next()
+                .await
+                .expect("contextUpdate frame")
+                .expect("valid frame");
+            let update_json: Value = match update_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid contextUpdate json"),
+                other => panic!("expected text contextUpdate frame, got {other:?}"),
+            };
+            assert_eq!(
+                update_json,
+                json!({
+                    "contextUpdate": {
+                        "systemInstruction": {
+                            "parts": [{ "text": "Speak slowly and warmly." }]
+                        },
+                        "tools": [
+                            {
+                                "functionDeclarations": [
+                                    {
+                                        "name": "web_search",
+                                        "description": "Search the web",
+                                        "parameters": {
+                                            "type": "OBJECT",
+                                            "properties": {
+                                                "query": { "type": "STRING" }
+                                            },
+                                            "required": ["query"]
+                                        }
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                })
+            );
+
+            let next_frame = ws.next().await.expect("close frame").expect("valid frame");
+            assert!(
+                matches!(next_frame, Message::Close(_)),
+                "blank contextUpdate must be a no-op; expected Close, got {next_frame:?}"
+            );
+        });
+
+        let mut cfg = test_config(format!("ws://{addr}"));
+        cfg.voice = "voice_elderly_warm".to_string();
+        cfg.language_code = Some("vi-VN".to_string());
+        cfg.thinking_level = Some(ThinkingLevel::High);
+        cfg.proactive_video = true;
+        cfg.enable_session_resumption = true;
+        cfg.session_resumption_handle = Some("resume-handle-42".to_string());
+
+        let (mut sender, _receiver) = connect_session(&cfg)
+            .await
+            .expect("connect_session with Gemini 4 Live options");
+
+        // Blank system instruction with no tools must be a no-op.
+        sender
+            .send_context_update(Some("   "), None)
+            .await
+            .expect("blank context update should succeed as no-op");
+        sender
+            .send_context_update(None, None)
+            .await
+            .expect("empty context update should succeed as no-op");
+
+        let tools = vec![sample_tool_declaration()];
+        sender
+            .send_context_update(Some("  Speak slowly and warmly. "), Some(&tools))
+            .await
+            .expect("send context update");
+
         sender.close().await.expect("close sender");
         server_task.await.expect("server task");
     }

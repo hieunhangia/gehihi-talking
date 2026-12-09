@@ -2,13 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  DEFAULT_TOOL_BUSY_TEXT,
   MAX_WS_BUFFERED_BYTES_FOR_VIDEO,
   MOBILE_LANDSCAPE_MAX_HEIGHT,
   appendTranscriptChunk,
+  createInitialSessionState,
   deriveCameraUiState,
   deriveUiStatus,
+  normalizeServerActivity,
+  reduceSessionState,
   shouldSendVideoFrame,
   shouldSendCameraOffFrame,
+  shouldSendCameraState,
   updateSubtitleState,
   formatMicErrorMessage,
   formatAudioLevel,
@@ -16,83 +21,315 @@ import {
   tryLockPortraitOrientation,
 } from '../../static/app.js';
 
-test('deriveUiStatus handles idle, connecting, stopping, and active states including barge-in', () => {
-  assert.deepEqual(deriveUiStatus({ sessionState: 'idle' }), {
+test('normalizeServerActivity normalizes valid states, trims tool/label, and falls back safely', () => {
+  assert.deepEqual(normalizeServerActivity(null), {
     state: 'idle',
+    tool: null,
+    label: null,
+  });
+  assert.deepEqual(normalizeServerActivity(undefined), {
+    state: 'idle',
+    tool: null,
+    label: null,
+  });
+  assert.deepEqual(normalizeServerActivity({ state: 'unknown_future_state', tool: 'foo' }), {
+    state: 'idle',
+    tool: null,
+    label: null,
+  });
+
+  assert.deepEqual(
+    normalizeServerActivity({
+      state: 'tool_running',
+      tool: '  web_search  ',
+      label: '  Đang tra cứu thông tin...  ',
+    }),
+    {
+      state: 'tool_running',
+      tool: 'web_search',
+      label: 'Đang tra cứu thông tin...',
+    },
+  );
+
+  assert.deepEqual(
+    normalizeServerActivity({
+      state: 'tool_running',
+      tool: '   ',
+      label: '',
+    }),
+    {
+      state: 'tool_running',
+      tool: null,
+      label: null,
+    },
+  );
+
+  for (const state of ['idle', 'reconnecting', 'thinking']) {
+    assert.deepEqual(
+      normalizeServerActivity({
+        state,
+        tool: 'web_search',
+        label: 'Ignored label',
+      }),
+      {
+        state,
+        tool: null,
+        label: null,
+      },
+    );
+  }
+});
+
+test('reduceSessionState handles full session lifecycle while preserving cameraActive', () => {
+  const initial = createInitialSessionState({ cameraActive: true });
+  assert.deepEqual(initial, {
+    connection: 'idle',
+    isPlaying: false,
+    isBargeInActive: false,
+    cameraActive: true,
+    serverActivity: { state: 'idle', tool: null, label: null },
+  });
+
+  const connecting = reduceSessionState(initial, { type: 'session_connect' });
+  assert.deepEqual(connecting, {
+    connection: 'connecting',
+    isPlaying: false,
+    isBargeInActive: false,
+    cameraActive: true,
+    serverActivity: { state: 'idle', tool: null, label: null },
+  });
+
+  const active = reduceSessionState(connecting, { type: 'session_ready' });
+  assert.deepEqual(active, {
+    connection: 'active',
+    isPlaying: false,
+    isBargeInActive: false,
+    cameraActive: true,
+    serverActivity: { state: 'idle', tool: null, label: null },
+  });
+
+  const busy = reduceSessionState(active, {
+    type: 'server_activity',
+    state: 'tool_running',
+    tool: 'web_search',
+    label: 'Đang tra cứu thông tin...',
+  });
+  const stopping = reduceSessionState(busy, { type: 'session_stopping' });
+  assert.equal(stopping.connection, 'stopping');
+
+  const stopped = reduceSessionState(stopping, { type: 'session_stopped' });
+  assert.deepEqual(stopped, {
+    connection: 'idle',
+    isPlaying: false,
+    isBargeInActive: false,
+    cameraActive: true,
+    serverActivity: { state: 'idle', tool: null, label: null },
+  });
+
+  assert.equal(reduceSessionState(stopped, null), stopped);
+  assert.equal(reduceSessionState(stopped, { type: 'unknown_action' }), stopped);
+});
+
+test('reduceSessionState keeps NON_BLOCKING tool_running across filler playback and turn_complete', () => {
+  let state = createInitialSessionState();
+  state = reduceSessionState(state, { type: 'session_connect' });
+  state = reduceSessionState(state, { type: 'session_ready' });
+
+  state = reduceSessionState(state, {
+    type: 'server_activity',
+    state: 'tool_running',
+    tool: 'web_search',
+    label: 'Đang tra cứu thông tin...',
+  });
+  state = reduceSessionState(state, { type: 'playback_changed', playing: true });
+  assert.equal(deriveUiStatus(state).state, 'speaking');
+
+  state = reduceSessionState(state, { type: 'playback_changed', playing: false });
+  assert.equal(deriveUiStatus(state).state, 'tool_running');
+
+  state = reduceSessionState(state, { type: 'server_turn_complete' });
+  assert.equal(state.serverActivity.state, 'tool_running');
+  assert.equal(state.serverActivity.tool, 'web_search');
+  assert.equal(deriveUiStatus(state).state, 'tool_running');
+});
+
+test('reduceSessionState handles false-alarm barge-in recovery, server_interrupted, reconnecting, and camera_changed', () => {
+  let state = reduceSessionState(createInitialSessionState(), { type: 'session_ready' });
+  state = reduceSessionState(state, { type: 'playback_changed', playing: true });
+  state = reduceSessionState(state, { type: 'barge_in_changed', active: true });
+  assert.equal(deriveUiStatus(state).state, 'listening');
+
+  // False-alarm barge-in ends while audio is still playing -> returns to speaking
+  state = reduceSessionState(state, { type: 'barge_in_changed', active: false });
+  assert.equal(state.isPlaying, true);
+  assert.equal(deriveUiStatus(state).state, 'speaking');
+
+  // Playback ends -> clears both isPlaying and isBargeInActive
+  state = reduceSessionState(state, { type: 'barge_in_changed', active: true });
+  state = reduceSessionState(state, { type: 'playback_changed', playing: false });
+  assert.equal(state.isPlaying, false);
+  assert.equal(state.isBargeInActive, false);
+
+  // server_interrupted clears isBargeInActive without wiping serverActivity
+  state = reduceSessionState(state, {
+    type: 'server_activity',
+    state: 'thinking',
+  });
+  state = reduceSessionState(state, { type: 'barge_in_changed', active: true });
+  state = reduceSessionState(state, { type: 'server_interrupted' });
+  assert.equal(state.isBargeInActive, false);
+  assert.equal(state.serverActivity.state, 'thinking');
+
+  // server_activity(reconnecting) clears isBargeInActive; subsequent idle restores idle
+  state = reduceSessionState(state, { type: 'barge_in_changed', active: true });
+  state = reduceSessionState(state, { type: 'server_activity', state: 'reconnecting' });
+  assert.equal(state.isBargeInActive, false);
+  assert.equal(state.serverActivity.state, 'reconnecting');
+
+  state = reduceSessionState(state, { type: 'server_activity', state: 'idle' });
+  assert.equal(state.serverActivity.state, 'idle');
+
+  // camera_changed toggles cameraActive without disturbing connection or serverActivity
+  state = reduceSessionState(state, {
+    type: 'server_activity',
+    state: 'tool_running',
+    tool: 'web_search',
+    label: 'Đang tìm...',
+  });
+  state = reduceSessionState(state, { type: 'camera_changed', active: true });
+  assert.equal(state.cameraActive, true);
+  assert.equal(state.connection, 'active');
+  assert.equal(state.serverActivity.state, 'tool_running');
+});
+
+test('deriveUiStatus handles idle, connecting, stopping, and active states including barge-in', () => {
+  assert.deepEqual(deriveUiStatus(), {
+    state: 'idle',
+    tone: 'idle',
     statusText: 'Sẵn sàng nói chuyện',
     buttonLabel: 'Bấm để nói',
     showStopIcon: false,
+    showInputLevel: false,
   });
 
-  assert.deepEqual(deriveUiStatus({ sessionState: 'connecting' }), {
+  assert.deepEqual(deriveUiStatus({ connection: 'idle' }), {
+    state: 'idle',
+    tone: 'idle',
+    statusText: 'Sẵn sàng nói chuyện',
+    buttonLabel: 'Bấm để nói',
+    showStopIcon: false,
+    showInputLevel: false,
+  });
+
+  assert.deepEqual(deriveUiStatus({ connection: 'connecting' }), {
     state: 'connecting',
+    tone: 'connecting',
     statusText: 'Đang kết nối...',
     buttonLabel: 'Hủy kết nối',
     showStopIcon: true,
+    showInputLevel: false,
   });
 
-  assert.deepEqual(deriveUiStatus({ sessionState: 'stopping' }), {
+  assert.deepEqual(deriveUiStatus({ connection: 'stopping' }), {
     state: 'stopping',
+    tone: 'stopping',
     statusText: 'Đang tắt...',
     buttonLabel: 'Đang tắt...',
     showStopIcon: true,
+    showInputLevel: false,
   });
 
   const listeningExpected = {
     state: 'listening',
+    tone: 'listening',
     statusText: 'Đang nghe bạn nói...',
     buttonLabel: 'Bấm để dừng',
     showStopIcon: true,
+    showInputLevel: true,
   };
 
   assert.deepEqual(
-    deriveUiStatus({ sessionState: 'active', isPlaying: false, isSearching: false }),
+    deriveUiStatus({ connection: 'active', isPlaying: false }),
     listeningExpected,
   );
 
+  // Active barge-in during tool_running + playback switches UI immediately to listening
   assert.deepEqual(
-    deriveUiStatus({ sessionState: 'active', isPlaying: true, isSearching: true, isBargeInActive: true }),
+    deriveUiStatus({
+      connection: 'active',
+      isPlaying: true,
+      isBargeInActive: true,
+      serverActivity: {
+        state: 'tool_running',
+        tool: 'web_search',
+        label: 'Đang tra cứu thông tin...',
+      },
+    }),
+    listeningExpected,
+  );
+
+  // While tool_running + isPlaying (filler speech), UI shows speaking
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      isPlaying: true,
+      isBargeInActive: false,
+      serverActivity: {
+        state: 'tool_running',
+        tool: 'web_search',
+        label: 'Đang tra cứu thông tin...',
+      },
+    }),
     {
-      state: 'searching',
-      statusText: 'Đang tra cứu thông tin...',
+      state: 'speaking',
+      tone: 'speaking',
+      statusText: 'Trợ lý đang trả lời...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: false,
     },
   );
 
-  const speakingExpected = {
-    state: 'speaking',
-    statusText: 'Trợ lý đang trả lời...',
-    buttonLabel: 'Bấm để dừng',
-    showStopIcon: true,
-  };
-
-  // Backward-compatible 3-field call
-  assert.deepEqual(
-    deriveUiStatus({ sessionState: 'active', isPlaying: true, isSearching: false }),
-    speakingExpected,
-  );
-
-  // Explicit isBargeInActive: false
+  // When filler speech finishes and tool_running is still active, UI shows tool_running with custom label
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
-      isPlaying: true,
-      isSearching: false,
-      isBargeInActive: false,
+      connection: 'active',
+      isPlaying: false,
+      serverActivity: {
+        state: 'tool_running',
+        tool: 'web_search',
+        label: 'Đang tra cứu thông tin...',
+      },
     }),
-    speakingExpected,
+    {
+      state: 'tool_running',
+      tone: 'busy',
+      statusText: 'Đang tra cứu thông tin...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
+    },
   );
 
-  // Active barge-in during playback switches UI immediately to listening
+  // Fallback label when tool_running has no label
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
-      isPlaying: true,
-      isSearching: false,
-      isBargeInActive: true,
+      connection: 'active',
+      isPlaying: false,
+      serverActivity: {
+        state: 'tool_running',
+        tool: 'custom_tool',
+        label: null,
+      },
     }),
-    listeningExpected,
+    {
+      state: 'tool_running',
+      tone: 'busy',
+      statusText: DEFAULT_TOOL_BUSY_TEXT,
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
+    },
   );
 });
 
@@ -151,78 +388,89 @@ test('formatMicErrorMessage maps browser media errors to clear Vietnamese guidan
   assert.match(formatMicErrorMessage(null), /Chưa mở được micro/);
 });
 
-test('deriveUiStatus adapts listening copy when isCameraActive is true without changing other states', () => {
+test('deriveUiStatus adapts listening copy when cameraActive is true without changing other states', () => {
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
+      connection: 'active',
       isPlaying: false,
-      isSearching: false,
-      isCameraActive: true,
+      cameraActive: true,
     }),
     {
       state: 'listening',
+      tone: 'listening',
       statusText: 'Đang nghe và xem qua camera...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: true,
     },
   );
 
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
+      connection: 'active',
       isPlaying: true,
-      isSearching: false,
       isBargeInActive: true,
-      isCameraActive: true,
+      cameraActive: true,
     }),
     {
       state: 'listening',
+      tone: 'listening',
       statusText: 'Đang nghe và xem qua camera...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: true,
     },
   );
 
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
+      connection: 'active',
       isPlaying: true,
-      isSearching: false,
-      isCameraActive: true,
+      cameraActive: true,
     }),
     {
       state: 'speaking',
+      tone: 'speaking',
       statusText: 'Trợ lý đang trả lời...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: false,
     },
   );
 
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'active',
+      connection: 'active',
       isPlaying: false,
-      isSearching: true,
-      isCameraActive: true,
+      cameraActive: true,
+      serverActivity: {
+        state: 'tool_running',
+        tool: 'web_search',
+        label: 'Đang tra cứu thông tin...',
+      },
     }),
     {
-      state: 'searching',
+      state: 'tool_running',
+      tone: 'busy',
       statusText: 'Đang tra cứu thông tin...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: false,
     },
   );
 
   assert.deepEqual(
     deriveUiStatus({
-      sessionState: 'idle',
-      isCameraActive: true,
+      connection: 'idle',
+      cameraActive: true,
     }),
     {
       state: 'idle',
+      tone: 'idle',
       statusText: 'Sẵn sàng nói chuyện',
       buttonLabel: 'Bấm để nói',
       showStopIcon: false,
+      showInputLevel: false,
     },
   );
 });
@@ -556,4 +804,185 @@ test('tryLockPortraitOrientation locks portrait and fails silently on errors or 
   assert.equal(await tryLockPortraitOrientation(undefined), false);
   assert.equal(await tryLockPortraitOrientation({}), false);
   assert.equal(await tryLockPortraitOrientation({ orientation: {} }), false);
+});
+
+test('deriveUiStatus handles reconnecting with highest priority in active session', () => {
+  const reconnectingExpected = {
+    state: 'reconnecting',
+    tone: 'connecting',
+    statusText: 'Đang giữ kết nối...',
+    buttonLabel: 'Bấm để dừng',
+    showStopIcon: true,
+    showInputLevel: false,
+  };
+
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      serverActivity: { state: 'reconnecting' },
+    }),
+    reconnectingExpected,
+  );
+
+  // Precedence over tool_running, speaking, thinking, barge-in, and camera-active listening
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      isPlaying: true,
+      isBargeInActive: true,
+      cameraActive: true,
+      serverActivity: { state: 'reconnecting' },
+    }),
+    reconnectingExpected,
+  );
+});
+
+test('deriveUiStatus handles thinking priority and barge-in/speaking/tool_running precedence', () => {
+  const thinkingExpected = {
+    state: 'thinking',
+    tone: 'busy',
+    statusText: 'Trợ lý đang suy nghĩ...',
+    buttonLabel: 'Bấm để dừng',
+    showStopIcon: true,
+    showInputLevel: false,
+  };
+
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      serverActivity: { state: 'thinking' },
+    }),
+    thinkingExpected,
+  );
+
+  // Yields to speaking when isPlaying is true and not barge-in
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      isPlaying: true,
+      isBargeInActive: false,
+      serverActivity: { state: 'thinking' },
+    }),
+    {
+      state: 'speaking',
+      tone: 'speaking',
+      statusText: 'Trợ lý đang trả lời...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
+    },
+  );
+
+  // Yields to listening immediately when isBargeInActive is true (with and without camera)
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      isBargeInActive: true,
+      cameraActive: false,
+      serverActivity: { state: 'thinking' },
+    }),
+    {
+      state: 'listening',
+      tone: 'listening',
+      statusText: 'Đang nghe bạn nói...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: true,
+    },
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({
+      connection: 'active',
+      isBargeInActive: true,
+      cameraActive: true,
+      serverActivity: { state: 'thinking' },
+    }),
+    {
+      state: 'listening',
+      tone: 'listening',
+      statusText: 'Đang nghe và xem qua camera...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: true,
+    },
+  );
+});
+
+test('shouldSendVideoFrame returns false when isReconnecting is true', () => {
+  assert.equal(
+    shouldSendVideoFrame({
+      sessionState: 'active',
+      wsReadyState: 1,
+      wsBufferedAmount: 0,
+      isReconnecting: true,
+    }),
+    false,
+  );
+});
+
+test('shouldSendCameraState detects non-switching camera transitions during active session', () => {
+  // false -> true during active session
+  assert.equal(
+    shouldSendCameraState({
+      wasCameraActive: false,
+      isCameraActive: true,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    true,
+  );
+
+  // true -> false during active session
+  assert.equal(
+    shouldSendCameraState({
+      wasCameraActive: true,
+      isCameraActive: false,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    true,
+  );
+
+  // Same state (no transition)
+  assert.equal(
+    shouldSendCameraState({
+      wasCameraActive: false,
+      isCameraActive: false,
+      sessionState: 'active',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSendCameraState({
+      wasCameraActive: true,
+      isCameraActive: true,
+      sessionState: 'active',
+    }),
+    false,
+  );
+
+  // Suppressed while switching camera
+  assert.equal(
+    shouldSendCameraState({
+      wasCameraActive: true,
+      isCameraActive: false,
+      isSwitchingCamera: true,
+      sessionState: 'active',
+    }),
+    false,
+  );
+
+  // Suppressed in non-active session states
+  for (const sessionState of ['idle', 'connecting', 'stopping']) {
+    assert.equal(
+      shouldSendCameraState({
+        wasCameraActive: false,
+        isCameraActive: true,
+        isSwitchingCamera: false,
+        sessionState,
+      }),
+      false,
+    );
+  }
 });

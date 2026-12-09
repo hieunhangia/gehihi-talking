@@ -3,6 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::{Context, Result};
 
+use crate::gemini::protocol::ThinkingLevel;
+
 const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 const DEFAULT_SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000);
 const DEFAULT_TAVILY_API_URL: &str = "https://api.tavily.com/search";
@@ -16,6 +18,10 @@ pub struct AppConfig {
     pub server_addr: SocketAddr,
     pub tavily_api_key: Option<String>,
     pub tavily_api_url: String,
+    pub gemini_language_code: Option<String>,
+    pub gemini_thinking_level: Option<ThinkingLevel>,
+    pub gemini_proactive_video: bool,
+    pub gemini_session_resumption: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -29,6 +35,10 @@ impl fmt::Debug for AppConfig {
             .field("server_addr", &self.server_addr)
             .field("tavily_api_key", &redacted_tavily_key)
             .field("tavily_api_url", &self.tavily_api_url)
+            .field("gemini_language_code", &self.gemini_language_code)
+            .field("gemini_thinking_level", &self.gemini_thinking_level)
+            .field("gemini_proactive_video", &self.gemini_proactive_video)
+            .field("gemini_session_resumption", &self.gemini_session_resumption)
             .finish()
     }
 }
@@ -69,6 +79,21 @@ impl AppConfig {
         let tavily_api_url = lookup_non_empty(&lookup, "TAVILY_API_URL")
             .unwrap_or_else(|| DEFAULT_TAVILY_API_URL.to_string());
 
+        let gemini_language_code = lookup_non_empty(&lookup, "GEMINI_LANGUAGE_CODE");
+
+        let gemini_thinking_level = match lookup_non_empty(&lookup, "GEMINI_THINKING_LEVEL") {
+            None => None,
+            Some(raw) => match ThinkingLevel::parse_level(&raw) {
+                Some(level) => Some(level),
+                None => anyhow::bail!(
+                    "Invalid GEMINI_THINKING_LEVEL '{raw}'; expected minimal, low, medium, or high"
+                ),
+            },
+        };
+
+        let gemini_proactive_video = lookup_bool(&lookup, "GEMINI_PROACTIVE_VIDEO", true)?;
+        let gemini_session_resumption = lookup_bool(&lookup, "GEMINI_SESSION_RESUMPTION", true)?;
+
         Ok(Self {
             gemini_api_key,
             gemini_model,
@@ -77,6 +102,10 @@ impl AppConfig {
             server_addr,
             tavily_api_key,
             tavily_api_url,
+            gemini_language_code,
+            gemini_thinking_level,
+            gemini_proactive_video,
+            gemini_session_resumption,
         })
     }
 
@@ -93,6 +122,20 @@ where
     lookup(key)
         .map(|val| val.trim().to_string())
         .filter(|val| !val.is_empty())
+}
+
+fn lookup_bool<F>(lookup: &F, key: &str, default: bool) -> Result<bool>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => anyhow::bail!("Invalid {key} '{raw}'; expected true/false"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -138,6 +181,10 @@ mod tests {
         assert_eq!(cfg.tavily_api_key, None);
         assert_eq!(cfg.tavily_api_url, DEFAULT_TAVILY_API_URL);
         assert!(!cfg.web_search_available());
+        assert_eq!(cfg.gemini_language_code, None);
+        assert_eq!(cfg.gemini_thinking_level, None);
+        assert!(cfg.gemini_proactive_video);
+        assert!(cfg.gemini_session_resumption);
     }
 
     #[test]
@@ -244,5 +291,70 @@ mod tests {
         let debug_without_tavily = format!("{cfg_without_tavily:?}");
         assert!(debug_without_tavily.contains("tavily_api_key: None"));
         assert!(!debug_without_tavily.contains(raw_gemini_key));
+    }
+
+    #[test]
+    fn gemini_4_live_optional_fields_default_on_whitespace_and_parse_overrides() {
+        let whitespace_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "gemini-4-live"),
+            ("GEMINI_VOICE", "Aoede"),
+            ("GEMINI_LANGUAGE_CODE", "   "),
+            ("GEMINI_THINKING_LEVEL", " \t\n "),
+            ("GEMINI_PROACTIVE_VIDEO", "  "),
+            ("GEMINI_SESSION_RESUMPTION", ""),
+        ]))
+        .expect("whitespace optional fields should fall back to defaults");
+
+        assert_eq!(whitespace_cfg.gemini_language_code, None);
+        assert_eq!(whitespace_cfg.gemini_thinking_level, None);
+        assert!(whitespace_cfg.gemini_proactive_video);
+        assert!(whitespace_cfg.gemini_session_resumption);
+
+        let override_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "gemini-4-live"),
+            ("GEMINI_VOICE", "vi-vn-advisor-1"),
+            ("GEMINI_LANGUAGE_CODE", " vi-VN "),
+            ("GEMINI_THINKING_LEVEL", "MEDIUM"),
+            ("GEMINI_PROACTIVE_VIDEO", "false"),
+            ("GEMINI_SESSION_RESUMPTION", "0"),
+        ]))
+        .expect("valid Gemini 4 Live overrides should succeed");
+
+        assert_eq!(override_cfg.gemini_language_code.as_deref(), Some("vi-VN"));
+        assert_eq!(
+            override_cfg.gemini_thinking_level,
+            Some(ThinkingLevel::Medium)
+        );
+        assert!(!override_cfg.gemini_proactive_video);
+        assert!(!override_cfg.gemini_session_resumption);
+    }
+
+    #[test]
+    fn invalid_thinking_level_or_boolean_returns_error() {
+        let invalid_thinking = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "gemini-4-live"),
+            ("GEMINI_VOICE", "Aoede"),
+            ("GEMINI_THINKING_LEVEL", "ultra"),
+        ]))
+        .expect_err("invalid thinking level should fail");
+        assert!(
+            invalid_thinking
+                .to_string()
+                .contains("GEMINI_THINKING_LEVEL")
+        );
+
+        for key in ["GEMINI_PROACTIVE_VIDEO", "GEMINI_SESSION_RESUMPTION"] {
+            let err = AppConfig::from_lookup(map_lookup(&[
+                ("GEMINI_API_KEY", "k"),
+                ("GEMINI_MODEL", "gemini-4-live"),
+                ("GEMINI_VOICE", "Aoede"),
+                (key, "maybe"),
+            ]))
+            .expect_err("invalid bool should fail");
+            assert!(err.to_string().contains(key));
+        }
     }
 }

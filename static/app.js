@@ -7,6 +7,16 @@ import {
 
 export const MAX_WS_BUFFERED_BYTES_FOR_VIDEO = 512 * 1024;
 export const MOBILE_LANDSCAPE_MAX_HEIGHT = 540;
+export const DEFAULT_TOOL_BUSY_TEXT = 'Đang xử lý yêu cầu...';
+export const DEFAULT_TOOL_ERROR_NOTICE =
+  'Lúc này chưa thực hiện được thao tác này, trợ lý vẫn sẽ trả lời bạn.';
+
+const VALID_SERVER_ACTIVITY_STATES = new Set([
+  'idle',
+  'reconnecting',
+  'tool_running',
+  'thinking',
+]);
 
 const FALLBACK_CONFIG = {
   model: 'gemini-4-live',
@@ -42,7 +52,7 @@ export function appendTranscriptChunk(existing, delta) {
 /**
  * Check whether the WebSocket is ready and unblocked enough to send a video frame.
  *
- * @param {{ sessionState: string, wsReadyState: number, wsBufferedAmount?: number, openState?: number }} params
+ * @param {{ sessionState: string, wsReadyState: number, wsBufferedAmount?: number, openState?: number, isReconnecting?: boolean }} params
  * @returns {boolean}
  */
 export function shouldSendVideoFrame({
@@ -50,12 +60,34 @@ export function shouldSendVideoFrame({
   wsReadyState,
   wsBufferedAmount = 0,
   openState = 1,
+  isReconnecting = false,
 }) {
   return (
     sessionState === 'active' &&
+    !isReconnecting &&
     wsReadyState === openState &&
     Number.isFinite(wsBufferedAmount) &&
     wsBufferedAmount <= MAX_WS_BUFFERED_BYTES_FOR_VIDEO
+  );
+}
+
+/**
+ * Determine whether a `camera_state` control message should be sent to sync
+ * backend Proactive Video context after a camera state transition.
+ *
+ * @param {{ wasCameraActive: boolean, isCameraActive: boolean, isSwitchingCamera?: boolean, sessionState: string }} params
+ * @returns {boolean}
+ */
+export function shouldSendCameraState({
+  wasCameraActive,
+  isCameraActive,
+  isSwitchingCamera = false,
+  sessionState,
+}) {
+  return (
+    Boolean(wasCameraActive) !== Boolean(isCameraActive) &&
+    !isSwitchingCamera &&
+    sessionState === 'active'
   );
 }
 
@@ -81,63 +113,223 @@ export function shouldSendCameraOffFrame({
 }
 
 /**
- * Derive status banner and primary call button copy/state from session flags.
+ * Normalize a raw server activity payload into a predictable shape.
  *
- * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean, isBargeInActive?: boolean, isCameraActive?: boolean }} flags
- * @returns {{ state: string, statusText: string, buttonLabel: string, showStopIcon: boolean }}
+ * @param {{ state?: unknown, tool?: unknown, label?: unknown } | null | undefined} raw
+ * @returns {{ state: 'idle' | 'reconnecting' | 'tool_running' | 'thinking', tool: string | null, label: string | null }}
  */
-export function deriveUiStatus({
-  sessionState,
-  isPlaying = false,
-  isSearching = false,
-  isBargeInActive = false,
-  isCameraActive = false,
-}) {
-  if (sessionState === 'connecting') {
+export function normalizeServerActivity(raw) {
+  if (!raw || typeof raw !== 'object' || !VALID_SERVER_ACTIVITY_STATES.has(raw.state)) {
+    return { state: 'idle', tool: null, label: null };
+  }
+  if (raw.state === 'tool_running') {
+    const tool = typeof raw.tool === 'string' && raw.tool.trim() ? raw.tool.trim() : null;
+    const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : null;
+    return { state: 'tool_running', tool, label };
+  }
+  return { state: raw.state, tool: null, label: null };
+}
+
+/**
+ * Create the initial session state object.
+ *
+ * @param {{ cameraActive?: boolean }} [options]
+ * @returns {{ connection: 'idle' | 'connecting' | 'active' | 'stopping', isPlaying: boolean, isBargeInActive: boolean, cameraActive: boolean, serverActivity: { state: string, tool: string | null, label: string | null } }}
+ */
+export function createInitialSessionState({ cameraActive = false } = {}) {
+  return {
+    connection: 'idle', // 'idle' | 'connecting' | 'active' | 'stopping'
+    isPlaying: false,
+    isBargeInActive: false,
+    cameraActive: Boolean(cameraActive),
+    serverActivity: { state: 'idle', tool: null, label: null },
+  };
+}
+
+/**
+ * Pure reducer for session state transitions.
+ *
+ * @param {ReturnType<typeof createInitialSessionState>} state
+ * @param {{ type: string, [key: string]: unknown } | null | undefined} action
+ * @returns {ReturnType<typeof createInitialSessionState>}
+ */
+export function reduceSessionState(state, action) {
+  if (!action || typeof action.type !== 'string') {
+    return state;
+  }
+
+  switch (action.type) {
+    case 'session_connect':
+      return {
+        ...state,
+        connection: 'connecting',
+        isPlaying: false,
+        isBargeInActive: false,
+        serverActivity: { state: 'idle', tool: null, label: null },
+      };
+    case 'session_ready':
+      return {
+        ...state,
+        connection: 'active',
+        serverActivity: { state: 'idle', tool: null, label: null },
+      };
+    case 'session_stopping':
+      return {
+        ...state,
+        connection: 'stopping',
+      };
+    case 'session_stopped':
+      return {
+        ...state,
+        connection: 'idle',
+        isPlaying: false,
+        isBargeInActive: false,
+        serverActivity: { state: 'idle', tool: null, label: null },
+      };
+    case 'server_activity': {
+      const nextActivity = normalizeServerActivity(action);
+      const nextBargeIn = nextActivity.state === 'reconnecting' ? false : state.isBargeInActive;
+      return {
+        ...state,
+        isBargeInActive: nextBargeIn,
+        serverActivity: nextActivity,
+      };
+    }
+    case 'playback_changed': {
+      const playing = Boolean(action.playing);
+      return {
+        ...state,
+        isPlaying: playing,
+        isBargeInActive: playing ? state.isBargeInActive : false,
+      };
+    }
+    case 'barge_in_changed':
+      return {
+        ...state,
+        isBargeInActive: Boolean(action.active),
+      };
+    case 'server_interrupted':
+      return {
+        ...state,
+        isBargeInActive: false,
+      };
+    case 'server_turn_complete':
+      return {
+        ...state,
+        isBargeInActive: state.isPlaying ? state.isBargeInActive : false,
+      };
+    case 'camera_changed':
+      return {
+        ...state,
+        cameraActive: Boolean(action.active),
+      };
+    default:
+      return state;
+  }
+}
+
+/**
+ * Derive status banner and primary call button copy, state, and semantic tone from session state.
+ *
+ * @param {Partial<ReturnType<typeof createInitialSessionState>>} [sessionState]
+ * @returns {{ state: string, tone: string, statusText: string, buttonLabel: string, showStopIcon: boolean, showInputLevel: boolean }}
+ */
+export function deriveUiStatus(sessionState = {}) {
+  const stateObj = sessionState && typeof sessionState === 'object' ? sessionState : {};
+  const connection = stateObj.connection;
+  const isPlaying = Boolean(stateObj.isPlaying);
+  const isBargeInActive = Boolean(stateObj.isBargeInActive);
+  const cameraActive = Boolean(stateObj.cameraActive);
+  const activity = normalizeServerActivity(stateObj.serverActivity);
+
+  if (connection === 'connecting') {
     return {
       state: 'connecting',
+      tone: 'connecting',
       statusText: 'Đang kết nối...',
       buttonLabel: 'Hủy kết nối',
       showStopIcon: true,
+      showInputLevel: false,
     };
   }
-  if (sessionState === 'stopping') {
+  if (connection === 'stopping') {
     return {
       state: 'stopping',
+      tone: 'stopping',
       statusText: 'Đang tắt...',
       buttonLabel: 'Đang tắt...',
       showStopIcon: true,
+      showInputLevel: false,
     };
   }
-  if (sessionState === 'active') {
-    if (isSearching) {
-      return {
-        state: 'searching',
-        statusText: 'Đang tra cứu thông tin...',
-        buttonLabel: 'Bấm để dừng',
-        showStopIcon: true,
-      };
-    }
-    if (isPlaying && !isBargeInActive) {
-      return {
-        state: 'speaking',
-        statusText: 'Trợ lý đang trả lời...',
-        buttonLabel: 'Bấm để dừng',
-        showStopIcon: true,
-      };
-    }
+  if (connection !== 'active') {
     return {
-      state: 'listening',
-      statusText: isCameraActive ? 'Đang nghe và xem qua camera...' : 'Đang nghe bạn nói...',
+      state: 'idle',
+      tone: 'idle',
+      statusText: 'Sẵn sàng nói chuyện',
+      buttonLabel: 'Bấm để nói',
+      showStopIcon: false,
+      showInputLevel: false,
+    };
+  }
+
+  if (activity.state === 'reconnecting') {
+    return {
+      state: 'reconnecting',
+      tone: 'connecting',
+      statusText: 'Đang giữ kết nối...',
       buttonLabel: 'Bấm để dừng',
       showStopIcon: true,
+      showInputLevel: false,
+    };
+  }
+  if (isBargeInActive) {
+    return {
+      state: 'listening',
+      tone: 'listening',
+      statusText: cameraActive ? 'Đang nghe và xem qua camera...' : 'Đang nghe bạn nói...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: true,
+    };
+  }
+  if (isPlaying) {
+    return {
+      state: 'speaking',
+      tone: 'speaking',
+      statusText: 'Trợ lý đang trả lời...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
+    };
+  }
+  if (activity.state === 'tool_running') {
+    return {
+      state: 'tool_running',
+      tone: 'busy',
+      statusText: activity.label || DEFAULT_TOOL_BUSY_TEXT,
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
+    };
+  }
+  if (activity.state === 'thinking') {
+    return {
+      state: 'thinking',
+      tone: 'busy',
+      statusText: 'Trợ lý đang suy nghĩ...',
+      buttonLabel: 'Bấm để dừng',
+      showStopIcon: true,
+      showInputLevel: false,
     };
   }
   return {
-    state: 'idle',
-    statusText: 'Sẵn sàng nói chuyện',
-    buttonLabel: 'Bấm để nói',
-    showStopIcon: false,
+    state: 'listening',
+    tone: 'listening',
+    statusText: cameraActive ? 'Đang nghe và xem qua camera...' : 'Đang nghe bạn nói...',
+    buttonLabel: 'Bấm để dừng',
+    showStopIcon: true,
+    showInputLevel: true,
   };
 }
 
@@ -309,11 +501,7 @@ export function initApp() {
   };
 
   let appConfig = { ...FALLBACK_CONFIG };
-  let sessionState = 'idle'; // 'idle' | 'connecting' | 'active' | 'stopping'
-  let isPlaying = false;
-  let isSearching = false;
-  let isBargeInActive = false;
-  let isCameraActive = false;
+  let session = createInitialSessionState();
   let cameraFacingMode = 'environment';
   let canSwitchCamera = false;
   let isCameraBusy = false;
@@ -361,6 +549,14 @@ export function initApp() {
     if (el && el.getAttribute(name) !== value) {
       el.setAttribute(name, value);
     }
+  }
+
+  function dispatch(action) {
+    session = reduceSessionState(session, action);
+  }
+
+  function isUpstreamReconnecting() {
+    return session.serverActivity.state === 'reconnecting';
   }
 
   function flushLevelUpdate() {
@@ -428,30 +624,29 @@ export function initApp() {
 
   const audioEngine = new VoiceAudioEngine({
     onPcmChunk(chunk) {
-      if (ws && ws.readyState === WebSocket.OPEN && sessionState === 'active') {
+      if (
+        ws &&
+        ws.readyState === WebSocket.OPEN &&
+        session.connection === 'active' &&
+        !isUpstreamReconnecting()
+      ) {
         ws.send(chunk);
       }
     },
     onInputLevel(rms) {
-      const nextLevelStr =
-        sessionState === 'active' && !isSearching && (!isPlaying || isBargeInActive)
-          ? formatAudioLevel(rms)
-          : '0';
-      scheduleLevelUpdate(nextLevelStr);
+      const ui = deriveUiStatus(session);
+      scheduleLevelUpdate(ui.showInputLevel ? formatAudioLevel(rms) : '0');
     },
     onPlaybackStateChange(playing) {
-      isPlaying = Boolean(playing);
-      if (!isPlaying) {
-        isBargeInActive = false;
-      }
+      dispatch({ type: 'playback_changed', playing });
       syncUi();
     },
     onBargeInStateChange(active) {
-      isBargeInActive = Boolean(active);
+      dispatch({ type: 'barge_in_changed', active });
       syncUi();
     },
     onError(err) {
-      if (sessionState === 'active' || sessionState === 'connecting') {
+      if (session.connection === 'active' || session.connection === 'connecting') {
         showNotice(formatMicErrorMessage(err), 'error');
       }
     },
@@ -462,26 +657,37 @@ export function initApp() {
       if (
         ws &&
         shouldSendVideoFrame({
-          sessionState,
+          sessionState: session.connection,
           wsReadyState: ws.readyState,
           wsBufferedAmount: ws.bufferedAmount,
           openState: WebSocket.OPEN,
+          isReconnecting: isUpstreamReconnecting(),
         })
       ) {
         ws.send(JSON.stringify({ type: 'video_frame', mimeType, data }));
       }
     },
     onStateChange({ active, facingMode, canSwitchCamera: canSwitch }) {
-      const wasCameraActive = isCameraActive;
-      isCameraActive = Boolean(active);
+      const wasCameraActive = session.cameraActive;
+      dispatch({ type: 'camera_changed', active });
       cameraFacingMode = facingMode === 'user' ? 'user' : 'environment';
       canSwitchCamera = Boolean(canSwitch);
       if (
+        shouldSendCameraState({
+          wasCameraActive,
+          isCameraActive: session.cameraActive,
+          isSwitchingCamera,
+          sessionState: session.connection,
+        })
+      ) {
+        sendCameraState(session.cameraActive);
+      }
+      if (
         shouldSendCameraOffFrame({
           wasCameraActive,
-          isCameraActive,
+          isCameraActive: session.cameraActive,
           isSwitchingCamera,
-          sessionState,
+          sessionState: session.connection,
         })
       ) {
         sendCameraOffSentinel();
@@ -493,14 +699,21 @@ export function initApp() {
     },
   });
 
+  function sendCameraState(active) {
+    if (ws && ws.readyState === WebSocket.OPEN && session.connection === 'active') {
+      ws.send(JSON.stringify({ type: 'camera_state', active: Boolean(active) }));
+    }
+  }
+
   function sendCameraOffSentinel() {
     if (
       !ws ||
       !shouldSendVideoFrame({
-        sessionState,
+        sessionState: session.connection,
         wsReadyState: ws.readyState,
         wsBufferedAmount: ws.bufferedAmount,
         openState: WebSocket.OPEN,
+        isReconnecting: isUpstreamReconnecting(),
       })
     ) {
       return;
@@ -554,31 +767,27 @@ export function initApp() {
   }
 
   function syncUi() {
-    const status = deriveUiStatus({
-      sessionState,
-      isPlaying,
-      isSearching,
-      isBargeInActive,
-      isCameraActive,
-    });
+    const status = deriveUiStatus(session);
     setDataset(els.statusBanner, 'state', status.state);
+    setDataset(els.statusBanner, 'tone', status.tone);
     setText(els.statusText, status.statusText);
 
     setDataset(els.callBtn, 'state', status.state);
+    setDataset(els.callBtn, 'tone', status.tone);
     setText(els.callBtnLabel, status.buttonLabel);
-    setDisabled(els.callBtn, sessionState === 'stopping');
+    setDisabled(els.callBtn, session.connection === 'stopping');
 
     setHidden(els.iconMic, status.showStopIcon);
     setHidden(els.iconStop, !status.showStopIcon);
 
-    if (sessionState !== 'active' || isSearching || (isPlaying && !isBargeInActive)) {
+    if (!status.showInputLevel) {
       scheduleLevelUpdate('0');
     }
 
     const cameraUi = deriveCameraUiState({
-      isCameraActive,
+      isCameraActive: session.cameraActive,
       isSwitchingCamera,
-      sessionState,
+      sessionState: session.connection,
       canSwitchCamera,
       cameraFacingMode,
     });
@@ -588,20 +797,20 @@ export function initApp() {
     setDataset(els.cameraPreview, 'mirrored', cameraUi.isMirrored ? 'true' : 'false');
 
     setHidden(els.cameraSwitchBtn, !cameraUi.showSwitchButton);
-    setDisabled(els.cameraSwitchBtn, isCameraBusy || sessionState === 'stopping');
+    setDisabled(els.cameraSwitchBtn, isCameraBusy || session.connection === 'stopping');
 
-    setDataset(els.cameraBtn, 'active', isCameraActive ? 'true' : 'false');
-    setAttr(els.cameraBtn, 'aria-pressed', isCameraActive ? 'true' : 'false');
-    setDisabled(els.cameraBtn, isCameraBusy || sessionState === 'stopping');
+    setDataset(els.cameraBtn, 'active', session.cameraActive ? 'true' : 'false');
+    setAttr(els.cameraBtn, 'aria-pressed', session.cameraActive ? 'true' : 'false');
+    setDisabled(els.cameraBtn, isCameraBusy || session.connection === 'stopping');
 
-    setHidden(els.iconCameraOn, isCameraActive);
-    setHidden(els.iconCameraOff, !isCameraActive);
+    setHidden(els.iconCameraOn, session.cameraActive);
+    setHidden(els.iconCameraOff, !session.cameraActive);
 
     setText(
       els.cameraBtnLabel,
-      isCameraBusy && !isCameraActive
+      isCameraBusy && !session.cameraActive
         ? 'Đang mở...'
-        : isCameraActive
+        : session.cameraActive
           ? 'Tắt camera'
           : 'Bật camera',
     );
@@ -662,29 +871,39 @@ export function initApp() {
 
     switch (msg.type) {
       case 'ready':
-        sessionState = 'active';
-        isSearching = false;
+        dispatch({ type: 'session_ready' });
         syncUi();
         if (cameraEngine.isActive) {
           cameraEngine.captureNow();
         }
         break;
-      case 'tool_status':
-        if (msg.status === 'searching') {
-          isSearching = true;
-          syncUi();
-        } else if (msg.status === 'done') {
-          isSearching = false;
-          syncUi();
-        } else if (msg.status === 'error') {
-          isSearching = false;
-          syncUi();
-          showNotice(
-            'Lúc này chưa tra cứu thêm được thông tin, trợ lý vẫn sẽ trả lời bạn.',
-            'warning',
-          );
+      case 'activity': {
+        const wasReconnecting = session.serverActivity.state === 'reconnecting';
+        dispatch({
+          type: 'server_activity',
+          state: msg.state,
+          tool: msg.tool,
+          label: msg.label,
+        });
+        syncUi();
+        if (
+          wasReconnecting &&
+          session.serverActivity.state !== 'reconnecting' &&
+          session.connection === 'active' &&
+          cameraEngine.isActive
+        ) {
+          cameraEngine.captureNow();
         }
         break;
+      }
+      case 'tool_error': {
+        const message =
+          typeof msg.message === 'string' && msg.message.trim()
+            ? msg.message.trim()
+            : DEFAULT_TOOL_ERROR_NOTICE;
+        showNotice(message, 'warning');
+        break;
+      }
       case 'input_transcript':
         break;
       case 'output_transcript':
@@ -694,17 +913,13 @@ export function initApp() {
         appendAssistantSubtitle(msg.text || '', 'text_delta');
         break;
       case 'interrupted':
-        isSearching = false;
-        isBargeInActive = false;
+        dispatch({ type: 'server_interrupted' });
         audioEngine.interruptPlayback();
         endAssistantTurn();
         syncUi();
         break;
       case 'turn_complete':
-        isSearching = false;
-        if (!isPlaying) {
-          isBargeInActive = false;
-        }
+        dispatch({ type: 'server_turn_complete' });
         endAssistantTurn();
         syncUi();
         break;
@@ -718,7 +933,7 @@ export function initApp() {
       }
       case 'error':
         showNotice(msg.message || 'Có trục trặc kết nối từ máy chủ.', 'error');
-        if (sessionState !== 'active') {
+        if (session.connection !== 'active') {
           void stopSession({ sendStop: false });
         }
         break;
@@ -728,15 +943,12 @@ export function initApp() {
   }
 
   async function startSession() {
-    if (sessionState !== 'idle') {
+    if (session.connection !== 'idle') {
       return;
     }
 
     hideNotice();
-    isSearching = false;
-    isPlaying = false;
-    isBargeInActive = false;
-    sessionState = 'connecting';
+    dispatch({ type: 'session_connect' });
     syncUi();
 
     try {
@@ -748,7 +960,7 @@ export function initApp() {
       return;
     }
 
-    if (sessionState !== 'connecting') {
+    if (session.connection !== 'connecting') {
       await audioEngine.stop();
       return;
     }
@@ -760,13 +972,14 @@ export function initApp() {
     ws = socket;
 
     socket.onopen = () => {
-      if (socket !== ws || sessionState !== 'connecting') {
+      if (socket !== ws || session.connection !== 'connecting') {
         return;
       }
       socket.send(
         JSON.stringify({
           type: 'start',
           voice: appConfig.defaultVoice,
+          cameraActive: Boolean(cameraEngine.isActive),
         }),
       );
     };
@@ -790,7 +1003,7 @@ export function initApp() {
     };
 
     socket.onerror = () => {
-      if (socket !== ws || sessionState === 'stopping' || sessionState === 'idle') {
+      if (socket !== ws || session.connection === 'stopping' || session.connection === 'idle') {
         return;
       }
       showNotice('Mất kết nối tới máy chủ. Bạn vui lòng bấm thử lại.', 'error');
@@ -808,13 +1021,13 @@ export function initApp() {
     if (stopPromise) {
       return stopPromise;
     }
-    if (sessionState === 'idle' && !ws) {
+    if (session.connection === 'idle' && !ws) {
       syncUi();
       return;
     }
 
     stopPromise = (async () => {
-      sessionState = 'stopping';
+      dispatch({ type: 'session_stopping' });
       syncUi();
 
       const socket = ws;
@@ -841,10 +1054,7 @@ export function initApp() {
       await audioEngine.stop();
       cancelPendingFrames({ flushSubtitles: true });
       endAssistantTurn();
-      isSearching = false;
-      isPlaying = false;
-      isBargeInActive = false;
-      sessionState = 'idle';
+      dispatch({ type: 'session_stopped' });
       syncUi();
     })();
 
@@ -859,9 +1069,9 @@ export function initApp() {
 
   els.callBtn.addEventListener('click', () => {
     void tryLockPortraitOrientation(window.screen);
-    if (sessionState === 'idle') {
+    if (session.connection === 'idle') {
       void startSession();
-    } else if (sessionState === 'connecting' || sessionState === 'active') {
+    } else if (session.connection === 'connecting' || session.connection === 'active') {
       void stopSession({ sendStop: true });
     }
   });
@@ -869,7 +1079,7 @@ export function initApp() {
   if (els.cameraBtn) {
     els.cameraBtn.addEventListener('click', async () => {
       void tryLockPortraitOrientation(window.screen);
-      if (isCameraBusy || sessionState === 'stopping') {
+      if (isCameraBusy || session.connection === 'stopping') {
         return;
       }
       isCameraBusy = true;
@@ -891,7 +1101,7 @@ export function initApp() {
 
   if (els.cameraSwitchBtn) {
     els.cameraSwitchBtn.addEventListener('click', async () => {
-      if (isCameraBusy || !cameraEngine.isActive || sessionState === 'stopping') {
+      if (isCameraBusy || !cameraEngine.isActive || session.connection === 'stopping') {
         return;
       }
       isCameraBusy = true;
@@ -901,7 +1111,8 @@ export function initApp() {
         await cameraEngine.switchCamera();
       } catch (err) {
         showNotice(formatCameraErrorMessage(err), 'error');
-        if (!cameraEngine.isActive && sessionState === 'active') {
+        if (!cameraEngine.isActive && session.connection === 'active') {
+          sendCameraState(false);
           sendCameraOffSentinel();
         }
       } finally {
