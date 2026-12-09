@@ -466,6 +466,7 @@ button:focus-visible {
   font-weight: 600;
   line-height: 1.5;
   scroll-behavior: smooth;
+  contain: layout style;
 }
 
 .subtitle-text[data-empty="true"] {
@@ -481,6 +482,8 @@ button:focus-visible {
 
 /* Zone 3: Primary Call Button + Secondary Camera Toggle */
 .action-stage {
+  position: relative;
+  z-index: 0;
   flex-shrink: 0;
   display: flex;
   gap: var(--space-sm);
@@ -489,12 +492,13 @@ button:focus-visible {
 }
 
 .call-btn {
+  position: relative;
   flex: 1.55;
   min-width: 0;
   min-height: clamp(112px, 18vh, 156px);
   padding: 18px 24px;
   border: 3px solid transparent;
-  border-radius: var(--radius-btn);
+  border-radius: var(--btn-radius, var(--radius-btn));
   background-color: var(--btn-start-bg);
   color: var(--text-on-dark);
   box-shadow: var(--shadow-btn);
@@ -507,8 +511,20 @@ button:focus-visible {
   text-align: center;
   transition:
     background-color 0.15s ease,
-    transform 0.12s ease,
-    box-shadow 0.08s ease-out;
+    transform 0.12s ease;
+}
+
+.call-btn::after {
+  content: "";
+  position: absolute;
+  inset: -14px;
+  border-radius: calc(var(--btn-radius, var(--radius-btn)) + 14px);
+  background-color: rgba(185, 28, 28, 0.24);
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0;
+  transform: scale(0.92);
+  transition: transform 0.08s ease-out, opacity 0.08s ease-out;
 }
 
 .call-btn-icon {
@@ -563,14 +579,15 @@ button:focus-visible {
 }
 
 /* Subtle voice-activity feedback while listening */
-.call-btn[data-state="listening"] {
-  box-shadow:
-    0 0 0 calc(var(--level, 0) * 14px) rgba(185, 28, 28, 0.24),
-    var(--shadow-btn);
+.call-btn[data-state="listening"]::after {
+  opacity: clamp(0, calc(var(--level, 0) * 1.35), 1);
+  transform: scale(calc(0.92 + var(--level, 0) * 0.08));
+  will-change: transform, opacity;
 }
 
 .call-btn[data-state="listening"] .call-btn-icon {
   transform: scale(calc(1 + var(--level, 0) * 0.16));
+  will-change: transform;
 }
 
 .call-btn:active:not(:disabled) {
@@ -693,8 +710,9 @@ button:focus-visible {
   }
 
   .call-btn {
+    --btn-radius: 22px;
     padding: 14px 16px;
-    border-radius: 22px;
+    border-radius: var(--btn-radius);
   }
 
   .call-btn-icon {
@@ -787,6 +805,11 @@ button:focus-visible {
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
     scroll-behavior: auto !important;
+  }
+
+  .call-btn[data-state="listening"]::after {
+    opacity: 0;
+    transform: none;
   }
 
   .call-btn[data-state="listening"] .call-btn-icon {

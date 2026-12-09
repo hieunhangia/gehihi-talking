@@ -9,6 +9,7 @@ import {
   shouldSendCameraOffFrame,
   updateSubtitleState,
   formatMicErrorMessage,
+  formatAudioLevel,
 } from '../../static/app.js';
 
 test('deriveUiStatus handles idle, connecting, stopping, and active states including barge-in', () => {
@@ -365,4 +366,14 @@ test('shouldSendCameraOffFrame returns true only on non-switching active->inacti
     }),
     false,
   );
+});
+
+test('formatAudioLevel scales, clamps, and quantizes RMS values to 2 decimal places', () => {
+  assert.equal(formatAudioLevel(0), '0');
+  assert.equal(formatAudioLevel(-0.1), '0');
+  assert.equal(formatAudioLevel(Number.NaN), '0');
+  assert.equal(formatAudioLevel(0.0005), '0');
+  assert.equal(formatAudioLevel(0.05), '0.30');
+  assert.equal(formatAudioLevel(0.1234), '0.74');
+  assert.equal(formatAudioLevel(0.5), '1.00');
 });

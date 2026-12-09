@@ -9,6 +9,53 @@ const PLAYBACK_DUCK_GAIN = 0.12;
 const PLAYBACK_DUCK_TIME_CONSTANT = 0.015;
 const PLAYBACK_UNDUCK_TIME_CONSTANT = 0.06;
 const WEBRTC_LOOPBACK_TIMEOUT_MS = 1500;
+const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
+
+function getPcm16LeByteRange(pcmBytes) {
+  let buffer;
+  let byteOffset;
+  let byteLength;
+
+  if (pcmBytes instanceof ArrayBuffer) {
+    buffer = pcmBytes;
+    byteOffset = 0;
+    byteLength = pcmBytes.byteLength;
+  } else if (ArrayBuffer.isView(pcmBytes)) {
+    buffer = pcmBytes.buffer;
+    byteOffset = pcmBytes.byteOffset;
+    byteLength = pcmBytes.byteLength;
+  } else {
+    throw new TypeError('pcmBytes must be an ArrayBuffer or ArrayBufferView');
+  }
+
+  return {
+    buffer,
+    byteOffset,
+    sampleCount: Math.floor(byteLength / 2),
+  };
+}
+
+function decodePcm16LeRangeInto(buffer, byteOffset, sampleCount, output) {
+  if (IS_LITTLE_ENDIAN && (byteOffset & 1) === 0) {
+    const int16 = new Int16Array(buffer, byteOffset, sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const sample = int16[i];
+      output[i] = sample < 0 ? sample / 0x8000 : sample / 0x7fff;
+    }
+  } else {
+    const view = new DataView(buffer, byteOffset, sampleCount * 2);
+    for (let i = 0; i < sampleCount; i++) {
+      const sample = view.getInt16(i * 2, true);
+      output[i] = sample < 0 ? sample / 0x8000 : sample / 0x7fff;
+    }
+  }
+}
+
+function decodePcm16LeInto(pcmBytes, output) {
+  const { buffer, byteOffset, sampleCount } = getPcm16LeByteRange(pcmBytes);
+  decodePcm16LeRangeInto(buffer, byteOffset, sampleCount, output);
+  return sampleCount;
+}
 
 /**
  * Convert raw 16-bit signed little-endian PCM bytes into normalized [-1, 1] Float32 samples.
@@ -18,23 +65,9 @@ const WEBRTC_LOOPBACK_TIMEOUT_MS = 1500;
  * @returns {Float32Array}
  */
 export function pcm16LeToFloat32(pcmBytes) {
-  let view;
-  if (pcmBytes instanceof ArrayBuffer) {
-    view = new DataView(pcmBytes);
-  } else if (ArrayBuffer.isView(pcmBytes)) {
-    view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength);
-  } else {
-    throw new TypeError('pcmBytes must be an ArrayBuffer or ArrayBufferView');
-  }
-
-  const sampleCount = Math.floor(view.byteLength / 2);
+  const { buffer, byteOffset, sampleCount } = getPcm16LeByteRange(pcmBytes);
   const output = new Float32Array(sampleCount);
-
-  for (let i = 0; i < sampleCount; i++) {
-    const sample = view.getInt16(i * 2, true);
-    output[i] = sample < 0 ? sample / 0x8000 : sample / 0x7fff;
-  }
-
+  decodePcm16LeRangeInto(buffer, byteOffset, sampleCount, output);
   return output;
 }
 
@@ -737,15 +770,15 @@ export class VoiceAudioEngine {
    * @param {ArrayBuffer | ArrayBufferView} pcmBytes
    */
   enqueuePcm24k(pcmBytes) {
-    let samples;
+    let sampleCount;
     try {
-      samples = pcm16LeToFloat32(pcmBytes);
+      ({ sampleCount } = getPcm16LeByteRange(pcmBytes));
     } catch (err) {
       this._reportError(err);
       return;
     }
 
-    if (samples.length === 0) {
+    if (sampleCount === 0) {
       return;
     }
 
@@ -761,8 +794,13 @@ export class VoiceAudioEngine {
 
       this._ensurePlaybackGraph(ctx);
 
-      const audioBuffer = ctx.createBuffer(1, samples.length, PLAYBACK_SAMPLE_RATE);
-      audioBuffer.copyToChannel(samples, 0);
+      const audioBuffer = ctx.createBuffer(1, sampleCount, PLAYBACK_SAMPLE_RATE);
+      if (typeof audioBuffer.getChannelData === 'function') {
+        decodePcm16LeInto(pcmBytes, audioBuffer.getChannelData(0));
+      } else {
+        const samples = pcm16LeToFloat32(pcmBytes);
+        audioBuffer.copyToChannel(samples, 0);
+      }
 
       const source = ctx.createBufferSource();
       source.buffer = audioBuffer;
@@ -803,11 +841,9 @@ export class VoiceAudioEngine {
    * Immediately stop all scheduled and active AI audio playback (barge-in).
    */
   interruptPlayback() {
-    const sources = Array.from(this._activeSources);
-    this._activeSources.clear();
     this._nextPlaybackTime = 0;
 
-    for (const source of sources) {
+    for (const source of this._activeSources) {
       source.onended = null;
       try {
         source.stop();
@@ -820,6 +856,7 @@ export class VoiceAudioEngine {
         // Ignore disconnect errors
       }
     }
+    this._activeSources.clear();
 
     this._echoGuard.onServerInterrupted(performance.now());
     if (this._masterGainNode && this._playbackCtx && this._playbackCtx.state !== 'closed') {

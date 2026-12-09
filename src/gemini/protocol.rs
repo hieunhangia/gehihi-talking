@@ -1,10 +1,21 @@
+use std::borrow::Cow;
+
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 
 const AUDIO_PCM_MIME_TYPE: &str = "audio/pcm;rate=16000";
+const REALTIME_AUDIO_PREFIX: &str =
+    r#"{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""#;
+const REALTIME_VIDEO_PREFIX: &str = r#"{"realtimeInput":{"video":{"mimeType":"#;
+const REALTIME_VIDEO_DATA_SEP: &str = r#","data":""#;
+const REALTIME_MEDIA_SUFFIX: &str = r#""}}}"#;
+
+/// Pre-serialized JSON payload for signaling the end of an audio stream.
+pub const AUDIO_STREAM_END_JSON: &str = r#"{"realtimeInput":{"audioStreamEnd":true}}"#;
 
 /// Name of the function-calling tool for live web search.
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
@@ -145,6 +156,76 @@ pub fn build_realtime_audio_message(pcm_bytes: &[u8]) -> Value {
     })
 }
 
+/// Directly encode a `realtimeInput.audio` JSON frame into a single pre-allocated `String`.
+pub fn encode_realtime_audio_json(pcm_bytes: &[u8]) -> String {
+    let encoded_len =
+        base64::encoded_len(pcm_bytes.len(), true).expect("PCM audio size overflows base64 length");
+    let mut out = String::with_capacity(
+        REALTIME_AUDIO_PREFIX.len() + encoded_len + REALTIME_MEDIA_SUFFIX.len(),
+    );
+    out.push_str(REALTIME_AUDIO_PREFIX);
+    STANDARD.encode_string(pcm_bytes, &mut out);
+    out.push_str(REALTIME_MEDIA_SUFFIX);
+    out
+}
+
+fn is_json_safe_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b >= 0x20 && b != b'"' && b != b'\\' && b < 0x7f)
+}
+
+fn encode_realtime_video_header(mime_type: &str, data_len: usize) -> Result<String> {
+    if is_json_safe_ascii(mime_type) {
+        let mut out = String::with_capacity(
+            REALTIME_VIDEO_PREFIX.len()
+                + 1
+                + mime_type.len()
+                + 1
+                + REALTIME_VIDEO_DATA_SEP.len()
+                + data_len
+                + REALTIME_MEDIA_SUFFIX.len(),
+        );
+        out.push_str(REALTIME_VIDEO_PREFIX);
+        out.push('"');
+        out.push_str(mime_type);
+        out.push('"');
+        out.push_str(REALTIME_VIDEO_DATA_SEP);
+        Ok(out)
+    } else {
+        let escaped_mime =
+            serde_json::to_string(mime_type).context("Failed to serialize video mimeType")?;
+        let mut out = String::with_capacity(
+            REALTIME_VIDEO_PREFIX.len()
+                + escaped_mime.len()
+                + REALTIME_VIDEO_DATA_SEP.len()
+                + data_len
+                + REALTIME_MEDIA_SUFFIX.len(),
+        );
+        out.push_str(REALTIME_VIDEO_PREFIX);
+        out.push_str(&escaped_mime);
+        out.push_str(REALTIME_VIDEO_DATA_SEP);
+        Ok(out)
+    }
+}
+
+/// Directly encode a `realtimeInput.video` JSON frame from an already base64-encoded payload.
+pub fn encode_realtime_video_base64_json(mime_type: &str, base64_data: &str) -> Result<String> {
+    let mut out = encode_realtime_video_header(mime_type, base64_data.len())?;
+    out.push_str(base64_data);
+    out.push_str(REALTIME_MEDIA_SUFFIX);
+    Ok(out)
+}
+
+/// Directly encode a `realtimeInput.video` JSON frame from raw image bytes into a single `String`.
+pub fn encode_realtime_video_json(mime_type: &str, image_bytes: &[u8]) -> Result<String> {
+    let encoded_len = base64::encoded_len(image_bytes.len(), true)
+        .context("Video frame size overflows base64 length")?;
+    let mut out = encode_realtime_video_header(mime_type, encoded_len)?;
+    STANDARD.encode_string(image_bytes, &mut out);
+    out.push_str(REALTIME_MEDIA_SUFFIX);
+    Ok(out)
+}
+
 /// Build a `realtimeInput` message carrying a single video frame.
 pub fn build_realtime_video_message(mime_type: &str, image_bytes: &[u8]) -> Value {
     let encoded = STANDARD.encode(image_bytes);
@@ -204,12 +285,14 @@ pub fn build_tool_response_message(responses: &[FunctionResponsePayload]) -> Val
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ServerEnvelope {
-    setup_complete: Option<Value>,
-    server_content: Option<ServerContent>,
+struct ServerEnvelope<'a> {
+    setup_complete: Option<IgnoredAny>,
+    #[serde(borrow)]
+    server_content: Option<ServerContent<'a>>,
     tool_call: Option<ServerToolCall>,
     tool_call_cancellation: Option<ServerToolCallCancellation>,
-    go_away: Option<GoAway>,
+    #[serde(borrow)]
+    go_away: Option<GoAway<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -237,54 +320,63 @@ struct ServerToolCallCancellation {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ServerContent {
+struct ServerContent<'a> {
     interrupted: Option<bool>,
-    model_turn: Option<ModelTurn>,
-    input_transcription: Option<Transcription>,
-    output_transcription: Option<Transcription>,
+    #[serde(borrow)]
+    model_turn: Option<ModelTurn<'a>>,
+    #[serde(borrow)]
+    input_transcription: Option<Transcription<'a>>,
+    #[serde(borrow)]
+    output_transcription: Option<Transcription<'a>>,
     turn_complete: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ModelTurn {
-    #[serde(default)]
-    parts: Vec<Part>,
+struct ModelTurn<'a> {
+    #[serde(default, borrow)]
+    parts: Vec<Part<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Part {
+struct Part<'a> {
     thought: Option<bool>,
-    text: Option<String>,
-    inline_data: Option<InlineData>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    inline_data: Option<InlineData<'a>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InlineData {
-    mime_type: Option<String>,
-    data: Option<String>,
+struct InlineData<'a> {
+    #[serde(borrow)]
+    mime_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    data: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Transcription {
-    text: Option<String>,
+struct Transcription<'a> {
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct GoAway {
-    time_left: Option<String>,
+struct GoAway<'a> {
+    #[serde(borrow)]
+    time_left: Option<Cow<'a, str>>,
 }
 
 /// Parse a raw JSON server frame from Gemini Live API into zero or more [`GeminiEvent`]s.
 pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
-    let envelope: ServerEnvelope =
+    let envelope: ServerEnvelope<'_> =
         serde_json::from_slice(raw_json).context("Failed to parse Gemini server JSON message")?;
 
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(2);
 
     if envelope.setup_complete.is_some() {
         events.push(GeminiEvent::SetupComplete);
@@ -306,10 +398,10 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
                     && mime_type.starts_with("audio/")
                 {
                     let pcm_data = STANDARD
-                        .decode(data)
+                        .decode(data.as_ref())
                         .context("Failed to decode base64 audio inlineData")?;
                     events.push(GeminiEvent::AudioChunk {
-                        mime_type,
+                        mime_type: mime_type.into_owned(),
                         pcm_data,
                     });
                 }
@@ -317,7 +409,9 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
                 if let Some(text) = part.text
                     && !text.is_empty()
                 {
-                    events.push(GeminiEvent::TextDelta { text });
+                    events.push(GeminiEvent::TextDelta {
+                        text: text.into_owned(),
+                    });
                 }
             }
         }
@@ -327,7 +421,9 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
             .and_then(|t| t.text)
             .filter(|t| !t.is_empty())
         {
-            events.push(GeminiEvent::InputTranscript { text });
+            events.push(GeminiEvent::InputTranscript {
+                text: text.into_owned(),
+            });
         }
 
         if let Some(text) = content
@@ -335,7 +431,9 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
             .and_then(|t| t.text)
             .filter(|t| !t.is_empty())
         {
-            events.push(GeminiEvent::OutputTranscript { text });
+            events.push(GeminiEvent::OutputTranscript {
+                text: text.into_owned(),
+            });
         }
 
         if content.turn_complete == Some(true) {
@@ -371,7 +469,7 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
 
     if let Some(go_away) = envelope.go_away {
         events.push(GeminiEvent::GoAway {
-            time_left: go_away.time_left,
+            time_left: go_away.time_left.map(Cow::into_owned),
         });
     }
 
@@ -673,5 +771,58 @@ mod tests {
         let raw = br#"{"serverContent":{"generationComplete":true}}"#;
         let events = parse_server_message(raw).expect("parse empty serverContent");
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn direct_realtime_encoders_match_build_value_outputs() {
+        let pcm = [0_u8, 1, 2, 127, 128, 255];
+        let encoded_audio: Value =
+            serde_json::from_str(&encode_realtime_audio_json(&pcm)).expect("valid audio json");
+        assert_eq!(encoded_audio, build_realtime_audio_message(&pcm));
+
+        let empty_audio: Value =
+            serde_json::from_str(&encode_realtime_audio_json(&[])).expect("valid empty audio json");
+        assert_eq!(empty_audio, build_realtime_audio_message(&[]));
+
+        let image = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let encoded_video: Value =
+            serde_json::from_str(&encode_realtime_video_json("image/jpeg", &image).unwrap())
+                .expect("valid video json");
+        assert_eq!(
+            encoded_video,
+            build_realtime_video_message("image/jpeg", &image)
+        );
+
+        let image_b64 = STANDARD.encode(image);
+        let encoded_video_b64: Value = serde_json::from_str(
+            &encode_realtime_video_base64_json("image/jpeg", &image_b64).unwrap(),
+        )
+        .expect("valid video b64 json");
+        assert_eq!(
+            encoded_video_b64,
+            build_realtime_video_message("image/jpeg", &image)
+        );
+
+        // Ensure special characters in mime_type are escaped into valid JSON.
+        let special_mime = "image/png;x=\"a\\b\"";
+        let encoded_special: Value =
+            serde_json::from_str(&encode_realtime_video_json(special_mime, &image).unwrap())
+                .expect("valid escaped mime video json");
+        assert_eq!(
+            encoded_special,
+            build_realtime_video_message(special_mime, &image)
+        );
+        let encoded_special_b64: Value = serde_json::from_str(
+            &encode_realtime_video_base64_json(special_mime, &image_b64).unwrap(),
+        )
+        .expect("valid escaped mime video b64 json");
+        assert_eq!(
+            encoded_special_b64,
+            build_realtime_video_message(special_mime, &image)
+        );
+
+        let stream_end: Value =
+            serde_json::from_str(AUDIO_STREAM_END_JSON).expect("valid stream end json");
+        assert_eq!(stream_end, build_audio_stream_end_message());
     }
 }

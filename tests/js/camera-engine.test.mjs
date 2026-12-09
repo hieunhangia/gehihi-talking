@@ -171,6 +171,10 @@ test('extractBase64FromDataUrl parses valid JPEG/PNG/WebP data URLs and rejects 
     mimeType: 'image/webp',
     data: 'UklGRg==',
   });
+  assert.deepEqual(extractBase64FromDataUrl('  DATA: image/jpeg ;BASE64,  /9j/4AAQ= \n '), {
+    mimeType: 'image/jpeg',
+    data: '/9j/4AAQ=',
+  });
 
   assert.equal(extractBase64FromDataUrl(''), null);
   assert.equal(extractBase64FromDataUrl(null), null);
@@ -179,8 +183,12 @@ test('extractBase64FromDataUrl parses valid JPEG/PNG/WebP data URLs and rejects 
   assert.equal(extractBase64FromDataUrl('https://example.com/photo.jpg'), null);
   assert.equal(extractBase64FromDataUrl('data:image/jpeg;base64,'), null);
   assert.equal(extractBase64FromDataUrl('data:image/jpeg;base64,   '), null);
+  assert.equal(extractBase64FromDataUrl('data:image/jpeg;base64'), null);
   assert.equal(extractBase64FromDataUrl('data:;base64,abc'), null);
+  assert.equal(extractBase64FromDataUrl('data:   ;base64,abc'), null);
   assert.equal(extractBase64FromDataUrl('data:image/jpeg,rawdata'), null);
+  assert.equal(extractBase64FromDataUrl('data:image/jpeg;charset=utf-8;base64,abc'), null);
+  assert.equal(extractBase64FromDataUrl('data:'), null);
 });
 
 test('formatCameraErrorMessage maps browser camera errors to calm Vietnamese guidance', () => {
@@ -655,4 +663,111 @@ test('createCameraOffFrame returns null safely when canvas or 2d context is unav
     })),
     null,
   );
+});
+
+test('CameraEngine offloads JPEG encoding via canvas.toBlob + FileReader and cancels cleanly on stop()', async () => {
+  const originalFileReader = globalThis.FileReader;
+  const frames = [];
+  const errors = [];
+  const toBlobCallbacks = [];
+  const toBlobCalls = [];
+  const readerInstances = [];
+
+  class MockFileReader {
+    constructor() {
+      this.result = null;
+      this.error = null;
+      this.onloadend = null;
+      this.onerror = null;
+      readerInstances.push(this);
+    }
+    readAsDataURL(blob) {
+      this.blob = blob;
+    }
+    resolveWith(dataUrl) {
+      this.result = dataUrl;
+      this.onloadend?.();
+    }
+  }
+
+  globalThis.FileReader = MockFileReader;
+  try {
+    const track = createMockTrack({ facingMode: 'environment' });
+    const stream = createMockStream([track]);
+    const videoElement = createMockVideoElement({
+      readyState: 4,
+      videoWidth: 1280,
+      videoHeight: 720,
+    });
+    const ctx = { drawImage() {} };
+    const asyncCanvas = {
+      width: 0,
+      height: 0,
+      getContext(kind) {
+        return kind === '2d' ? ctx : null;
+      },
+      toBlob(cb, mimeType, quality) {
+        toBlobCalls.push({ mimeType, quality });
+        toBlobCallbacks.push(cb);
+      },
+      toDataURL() {
+        throw new Error('toDataURL should not be called when toBlob + FileReader are available');
+      },
+    };
+    const timers = createMockTimers();
+
+    const engine = new CameraEngine({
+      onFrame: (frame) => frames.push(frame),
+      onError: (err) => errors.push(err),
+      mediaDevices: {
+        async getUserMedia() {
+          return stream;
+        },
+      },
+      createCanvas: () => asyncCanvas,
+      setIntervalFn: timers.setIntervalFn,
+      clearIntervalFn: timers.clearIntervalFn,
+    });
+
+    await engine.start({ videoElement });
+
+    // Initial capture started asynchronously via toBlob
+    assert.equal(toBlobCalls.length, 1);
+    assert.deepEqual(toBlobCalls[0], {
+      mimeType: 'image/jpeg',
+      quality: DEFAULT_JPEG_QUALITY,
+    });
+    assert.equal(frames.length, 0);
+
+    // Concurrent captureNow() while encoding is in flight should skip and return false
+    assert.equal(engine.captureNow(), false);
+    assert.equal(toBlobCalls.length, 1);
+
+    // Complete first encode -> emits frame and clears _isCapturing
+    toBlobCallbacks[0]({ size: 4 });
+    assert.equal(readerInstances.length, 1);
+    readerInstances[0].resolveWith('data:image/jpeg;base64,QVNZTkM=');
+    assert.deepEqual(frames, [
+      { mimeType: 'image/jpeg', data: 'QVNZTkM=', width: 768, height: 432 },
+    ]);
+
+    // Null blob clears _isCapturing so subsequent captureNow() still works
+    assert.equal(engine.captureNow(), true);
+    assert.equal(toBlobCalls.length, 2);
+    toBlobCallbacks[1](null);
+    assert.equal(frames.length, 1);
+
+    // Start a 3rd capture, then call stop() mid-encode before FileReader finishes
+    assert.equal(engine.captureNow(), true);
+    assert.equal(toBlobCalls.length, 3);
+    toBlobCallbacks[2]({ size: 4 });
+    assert.equal(readerInstances.length, 2);
+
+    engine.stop();
+    readerInstances[1].resolveWith('data:image/jpeg;base64,U1RBTEU=');
+    assert.equal(frames.length, 1);
+    assert.equal(errors.length, 0);
+  } finally {
+    globalThis.FileReader = originalFileReader;
+  }
 });

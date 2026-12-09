@@ -1,3 +1,7 @@
+const TARGET_SAMPLE_RATE = 16000;
+const CHUNK_SAMPLES = 640; // 40 ms at 16 kHz = 1280 bytes
+const HP_ALPHA = 0.954; // ~120 Hz 1st-order high-pass filter at 16 kHz
+
 /**
  * AudioWorkletProcessor that captures mono microphone input at the native
  * AudioContext sample rate, downsamples to 16 kHz via linear interpolation
@@ -5,13 +9,13 @@
  * signed little-endian PCM chunks to the main thread.
  */
 class PcmCaptureProcessor extends AudioWorkletProcessor {
-  static TARGET_SAMPLE_RATE = 16000;
-  static CHUNK_SAMPLES = 640; // 40 ms at 16 kHz = 1280 bytes
-  static HP_ALPHA = 0.954; // ~120 Hz 1st-order high-pass filter at 16 kHz
+  static TARGET_SAMPLE_RATE = TARGET_SAMPLE_RATE;
+  static CHUNK_SAMPLES = CHUNK_SAMPLES;
+  static HP_ALPHA = HP_ALPHA;
 
   constructor() {
     super();
-    this._buffer = new Int16Array(PcmCaptureProcessor.CHUNK_SAMPLES);
+    this._buffer = new Int16Array(CHUNK_SAMPLES);
     this._bufferIndex = 0;
     this._sumSquares = 0;
     this._phase = 0;
@@ -50,25 +54,16 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this._sumSquares = 0;
   }
 
-  _pushSample(sample) {
-    const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
-    const hp = PcmCaptureProcessor.HP_ALPHA * (this._hpPrevY + clamped - this._hpPrevX);
-    this._hpPrevX = clamped;
-    this._hpPrevY = hp;
-    this._sumSquares += hp * hp;
-    this._buffer[this._bufferIndex++] =
-      clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
-
-    if (this._bufferIndex >= PcmCaptureProcessor.CHUNK_SAMPLES) {
-      this._emitChunk(PcmCaptureProcessor.CHUNK_SAMPLES);
-      this._resetBuffer();
+  _emitChunk(length, sumSquares = this._sumSquares) {
+    const rms = length > 0 ? Math.min(1, Math.sqrt(sumSquares / length)) : 0;
+    let buffer;
+    if (length === CHUNK_SAMPLES) {
+      buffer = this._buffer.buffer;
+      this._buffer = new Int16Array(CHUNK_SAMPLES);
+    } else {
+      buffer = this._buffer.slice(0, length).buffer;
     }
-  }
-
-  _emitChunk(length) {
-    const chunk = this._buffer.slice(0, length);
-    const rms = length > 0 ? Math.min(1, Math.sqrt(this._sumSquares / length)) : 0;
-    this.port.postMessage({ type: 'pcm', buffer: chunk.buffer, rms }, [chunk.buffer]);
+    this.port.postMessage({ type: 'pcm', buffer, rms }, [buffer]);
   }
 
   process(inputs) {
@@ -86,33 +81,79 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
       return true;
     }
 
-    const nativeRate = sampleRate;
-    const targetRate = PcmCaptureProcessor.TARGET_SAMPLE_RATE;
+    let buffer = this._buffer;
+    let bufferIndex = this._bufferIndex;
+    let sumSquares = this._sumSquares;
+    let hpPrevX = this._hpPrevX;
+    let hpPrevY = this._hpPrevY;
 
-    if (nativeRate === targetRate) {
+    const nativeRate = sampleRate;
+
+    if (nativeRate === TARGET_SAMPLE_RATE) {
       for (let i = 0; i < input.length; i++) {
-        this._pushSample(input[i]);
+        const sample = input[i];
+        const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+        const hp = HP_ALPHA * (hpPrevY + clamped - hpPrevX);
+        hpPrevX = clamped;
+        hpPrevY = hp;
+        sumSquares += hp * hp;
+        buffer[bufferIndex++] =
+          clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+
+        if (bufferIndex >= CHUNK_SAMPLES) {
+          this._emitChunk(CHUNK_SAMPLES, sumSquares);
+          buffer = this._buffer;
+          bufferIndex = 0;
+          sumSquares = 0;
+        }
       }
+
+      this._bufferIndex = bufferIndex;
+      this._sumSquares = sumSquares;
+      this._hpPrevX = hpPrevX;
+      this._hpPrevY = hpPrevY;
       return true;
     }
 
-    const ratio = nativeRate / targetRate;
+    const ratio = nativeRate / TARGET_SAMPLE_RATE;
     const lastIndex = input.length - 1;
+    let phase = this._phase;
+    const prevSample = this._prevSample;
 
     // Interpolate while the next sample (idx0 + 1) is still within this quantum.
     // Any fractional phase in [lastIndex, input.length) carries over as a
     // negative offset into the next quantum, using _prevSample as index -1.
-    while (this._phase < lastIndex) {
-      const idx0 = Math.floor(this._phase);
-      const frac = this._phase - idx0;
-      const s0 = idx0 < 0 ? this._prevSample : input[idx0];
+    while (phase < lastIndex) {
+      const idx0 = Math.floor(phase);
+      const frac = phase - idx0;
+      const s0 = idx0 < 0 ? prevSample : input[idx0];
       const s1 = input[idx0 + 1];
-      this._pushSample(s0 + frac * (s1 - s0));
-      this._phase += ratio;
+      const sample = s0 + frac * (s1 - s0);
+
+      const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+      const hp = HP_ALPHA * (hpPrevY + clamped - hpPrevX);
+      hpPrevX = clamped;
+      hpPrevY = hp;
+      sumSquares += hp * hp;
+      buffer[bufferIndex++] =
+        clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+
+      if (bufferIndex >= CHUNK_SAMPLES) {
+        this._emitChunk(CHUNK_SAMPLES, sumSquares);
+        buffer = this._buffer;
+        bufferIndex = 0;
+        sumSquares = 0;
+      }
+
+      phase += ratio;
     }
 
+    this._bufferIndex = bufferIndex;
+    this._sumSquares = sumSquares;
+    this._hpPrevX = hpPrevX;
+    this._hpPrevY = hpPrevY;
     this._prevSample = input[lastIndex];
-    this._phase -= input.length;
+    this._phase = phase - input.length;
 
     return true;
   }

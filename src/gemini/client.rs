@@ -5,20 +5,23 @@ use anyhow::{Context, Result, bail};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::config::AppConfig;
 use crate::gemini::protocol::{
-    FunctionResponsePayload, GeminiEvent, build_audio_stream_end_message,
-    build_client_text_message, build_realtime_audio_message, build_realtime_video_message,
-    build_setup_message, build_tool_response_message, parse_server_message,
+    AUDIO_STREAM_END_JSON, FunctionResponsePayload, GeminiEvent, build_client_text_message,
+    build_setup_message, build_tool_response_message, encode_realtime_audio_json,
+    encode_realtime_video_base64_json, encode_realtime_video_json, parse_server_message,
 };
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+const UPSTREAM_MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -67,8 +70,8 @@ pub struct GeminiSender {
 impl GeminiSender {
     /// Send a chunk of 16kHz PCM audio to Gemini.
     pub async fn send_audio_pcm(&mut self, pcm_bytes: &[u8]) -> Result<()> {
-        let msg = build_realtime_audio_message(pcm_bytes);
-        self.send_json(&msg).await
+        let payload = encode_realtime_audio_json(pcm_bytes);
+        self.send_text_frame(payload.into()).await
     }
 
     /// Send a single video frame (e.g., JPEG/PNG/WebP) to Gemini.
@@ -76,14 +79,27 @@ impl GeminiSender {
         if image_bytes.is_empty() || mime_type.trim().is_empty() {
             return Ok(());
         }
-        let msg = build_realtime_video_message(mime_type, image_bytes);
-        self.send_json(&msg).await
+        let payload = encode_realtime_video_json(mime_type, image_bytes)?;
+        self.send_text_frame(payload.into()).await
+    }
+
+    /// Send a single pre-encoded base64 video frame (e.g., JPEG/PNG/WebP) to Gemini.
+    pub async fn send_video_frame_base64(
+        &mut self,
+        mime_type: &str,
+        base64_data: &str,
+    ) -> Result<()> {
+        if base64_data.is_empty() || mime_type.trim().is_empty() {
+            return Ok(());
+        }
+        let payload = encode_realtime_video_base64_json(mime_type, base64_data)?;
+        self.send_text_frame(payload.into()).await
     }
 
     /// Signal the end of the current user audio stream.
     pub async fn send_audio_stream_end(&mut self) -> Result<()> {
-        let msg = build_audio_stream_end_message();
-        self.send_json(&msg).await
+        self.send_text_frame(Utf8Bytes::from_static(AUDIO_STREAM_END_JSON))
+            .await
     }
 
     /// Send a completed user text turn to Gemini.
@@ -116,8 +132,12 @@ impl GeminiSender {
     async fn send_json(&mut self, value: &serde_json::Value) -> Result<()> {
         let payload =
             serde_json::to_string(value).context("Failed to serialize Gemini client message")?;
+        self.send_text_frame(payload.into()).await
+    }
+
+    async fn send_text_frame(&mut self, payload: Utf8Bytes) -> Result<()> {
         self.sink
-            .send(Message::Text(payload.into()))
+            .send(Message::Text(payload))
             .await
             .context("Failed to send WebSocket text message")
     }
@@ -176,9 +196,17 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
 
     tracing::debug!(ws_url = %cfg.ws_url, model = %cfg.model, voice = %cfg.voice, "Connecting to Gemini Live WebSocket");
 
-    let (ws_stream, _response) = connect_async(request)
-        .await
-        .context("Failed to connect to Gemini Live WebSocket")?;
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(UPSTREAM_MAX_MESSAGE_SIZE))
+        .max_frame_size(Some(UPSTREAM_MAX_FRAME_SIZE));
+
+    let (ws_stream, _response) = tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        connect_async_with_config(request, Some(ws_config), true),
+    )
+    .await
+    .context("Timed out connecting to Gemini Live WebSocket")?
+    .context("Failed to connect to Gemini Live WebSocket")?;
 
     let (mut sink, mut stream) = ws_stream.split();
 
@@ -190,9 +218,13 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
     ))
     .context("Failed to serialize Gemini setup message")?;
 
-    sink.send(Message::Text(setup_payload.into()))
-        .await
-        .context("Failed to send Gemini setup message")?;
+    tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        sink.send(Message::Text(setup_payload.into())),
+    )
+    .await
+    .context("Timed out sending Gemini setup message")?
+    .context("Failed to send Gemini setup message")?;
 
     let buffered_events = tokio::time::timeout(SETUP_TIMEOUT, wait_for_setup_complete(&mut stream))
         .await

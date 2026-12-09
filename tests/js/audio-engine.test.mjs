@@ -308,3 +308,111 @@ test('VoiceAudioEngine routes playback through masterGain -> analyser and handle
     globalThis.AudioContext = originalAudioContext;
   }
 });
+
+test('pcm16LeToFloat32 matches across aligned and odd-byte-offset views and enqueuePcm24k decodes directly into getChannelData', async () => {
+  const buf = new ArrayBuffer(10);
+  const view = new DataView(buf);
+  const samples = [-32768, -16384, 0, 16384, 32767];
+  // Write at even offset 0
+  for (let i = 0; i < samples.length; i++) {
+    view.setInt16(i * 2, samples[i], true);
+  }
+  const aligned = pcm16LeToFloat32(new Uint8Array(buf, 0, 10));
+
+  // Write same samples at odd offset 1 in an 11-byte buffer
+  const oddBuf = new ArrayBuffer(11);
+  const oddView = new DataView(oddBuf);
+  for (let i = 0; i < samples.length; i++) {
+    oddView.setInt16(1 + i * 2, samples[i], true);
+  }
+  const unaligned = pcm16LeToFloat32(new Uint8Array(oddBuf, 1, 10));
+  assert.deepEqual(Array.from(aligned), Array.from(unaligned));
+
+  // Verify enqueuePcm24k uses getChannelData(0) directly when available
+  const originalAudioContext = globalThis.AudioContext;
+  let copyToChannelCalls = 0;
+  let getChannelDataCalls = 0;
+  let capturedChannelData = null;
+
+  class DirectMockAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.currentTime = 0;
+      this.destination = { kind: 'destination' };
+    }
+    async resume() {}
+    async close() {
+      this.state = 'closed';
+    }
+    createGain() {
+      return {
+        gain: { value: 1, cancelScheduledValues() {}, setTargetAtTime() {}, setValueAtTime() {} },
+        connect() {},
+        disconnect() {},
+      };
+    }
+    createAnalyser() {
+      return {
+        fftSize: 512,
+        smoothingTimeConstant: 0,
+        getFloatTimeDomainData() {},
+        connect() {},
+        disconnect() {},
+      };
+    }
+    createBuffer(channels, length, sampleRate) {
+      const data = new Float32Array(length);
+      return {
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        getChannelData(ch) {
+          assert.equal(ch, 0);
+          getChannelDataCalls += 1;
+          capturedChannelData = data;
+          return data;
+        },
+        copyToChannel() {
+          copyToChannelCalls += 1;
+        },
+      };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start() {},
+        stop() {},
+      };
+    }
+  }
+
+  globalThis.AudioContext = DirectMockAudioContext;
+  try {
+    const errors = [];
+    const engine = new VoiceAudioEngine({
+      onError: (err) => errors.push(err),
+    });
+
+    engine.enqueuePcm24k(new Uint8Array(buf, 0, 10));
+    assert.equal(getChannelDataCalls, 1);
+    assert.equal(copyToChannelCalls, 0);
+    assert.deepEqual(Array.from(capturedChannelData), Array.from(aligned));
+
+    // Invalid input reports TypeError without throwing
+    engine.enqueuePcm24k('bad-input');
+    assert.equal(errors.length, 1);
+    assert.ok(errors[0] instanceof TypeError);
+
+    // 1-byte input has 0 samples -> early return without creating buffer
+    engine.enqueuePcm24k(new Uint8Array([1]));
+    assert.equal(getChannelDataCalls, 1);
+
+    await engine.stop();
+  } finally {
+    globalThis.AudioContext = originalAudioContext;
+  }
+});

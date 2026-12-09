@@ -55,13 +55,18 @@ export function extractBase64FromDataUrl(dataUrl) {
     return null;
   }
 
-  const match = dataUrl.trim().match(/^data:([^;]+);base64,([\s\S]+)$/i);
-  if (!match) {
+  const trimmed = dataUrl.trim();
+  if (trimmed.length < 14 || trimmed.slice(0, 5).toLowerCase() !== 'data:') {
     return null;
   }
 
-  const mimeType = match[1].trim();
-  const data = match[2].trim();
+  const semiIdx = trimmed.indexOf(';', 5);
+  if (semiIdx === -1 || trimmed.slice(semiIdx, semiIdx + 8).toLowerCase() !== ';base64,') {
+    return null;
+  }
+
+  const mimeType = trimmed.slice(5, semiIdx).trim();
+  const data = trimmed.slice(semiIdx + 8).trim();
   if (!mimeType || !data) {
     return null;
   }
@@ -449,7 +454,9 @@ export class CameraEngine {
       return false;
     }
 
+    const opSeq = this._opSeq;
     this._isCapturing = true;
+    let asyncPending = false;
     try {
       if (!this._canvas) {
         this._canvas = this._createCanvas();
@@ -466,13 +473,100 @@ export class CameraEngine {
       }
 
       if (!this._canvasCtx && typeof this._canvas.getContext === 'function') {
-        this._canvasCtx = this._canvas.getContext('2d');
+        this._canvasCtx = this._canvas.getContext('2d', { alpha: false });
       }
       if (!this._canvasCtx) {
         return false;
       }
 
       this._canvasCtx.drawImage(video, 0, 0, dims.width, dims.height);
+
+      if (
+        typeof this._canvas.toBlob === 'function' &&
+        typeof globalThis.FileReader === 'function'
+      ) {
+        asyncPending = true;
+        this._canvas.toBlob(
+          (blob) => {
+            if (!blob || !this._active || this._opSeq !== opSeq) {
+              if (this._opSeq === opSeq) {
+                this._isCapturing = false;
+              }
+              return;
+            }
+
+            let reader;
+            try {
+              reader = new globalThis.FileReader();
+            } catch (err) {
+              if (this._opSeq === opSeq) {
+                this._isCapturing = false;
+                if (this._active) {
+                  this._onError(err instanceof Error ? err : new Error(String(err)));
+                }
+              }
+              return;
+            }
+
+            reader.onloadend = () => {
+              if (this._opSeq !== opSeq) {
+                return;
+              }
+              this._isCapturing = false;
+              if (!this._active) {
+                return;
+              }
+              if (reader.error) {
+                this._onError(
+                  reader.error instanceof Error
+                    ? reader.error
+                    : new Error(String(reader.error)),
+                );
+                return;
+              }
+              const parsed = extractBase64FromDataUrl(reader.result);
+              if (!parsed) {
+                return;
+              }
+              this._onFrame({
+                mimeType: parsed.mimeType,
+                data: parsed.data,
+                width: dims.width,
+                height: dims.height,
+              });
+            };
+
+            reader.onerror = () => {
+              if (this._opSeq !== opSeq || !this._isCapturing) {
+                return;
+              }
+              this._isCapturing = false;
+              if (this._active) {
+                this._onError(
+                  reader.error instanceof Error
+                    ? reader.error
+                    : new Error(String(reader.error || 'Failed to read JPEG blob')),
+                );
+              }
+            };
+
+            try {
+              reader.readAsDataURL(blob);
+            } catch (err) {
+              if (this._opSeq === opSeq) {
+                this._isCapturing = false;
+                if (this._active) {
+                  this._onError(err instanceof Error ? err : new Error(String(err)));
+                }
+              }
+            }
+          },
+          'image/jpeg',
+          this._jpegQuality,
+        );
+        return true;
+      }
+
       const dataUrl = this._canvas.toDataURL('image/jpeg', this._jpegQuality);
       const parsed = extractBase64FromDataUrl(dataUrl);
       if (!parsed) {
@@ -487,10 +581,13 @@ export class CameraEngine {
       });
       return true;
     } catch (err) {
+      asyncPending = false;
       this._onError(err instanceof Error ? err : new Error(String(err)));
       return false;
     } finally {
-      this._isCapturing = false;
+      if (!asyncPending) {
+        this._isCapturing = false;
+      }
     }
   }
 
@@ -526,6 +623,7 @@ export class CameraEngine {
     const wasActive = this._active;
     this._opSeq += 1;
     this._active = false;
+    this._isCapturing = false;
 
     if (this._intervalId !== null) {
       this._clearIntervalFn(this._intervalId);

@@ -205,6 +205,18 @@ export function formatMicErrorMessage(err) {
   return 'Chưa mở được micro lúc này. Nhờ kiểm tra lại micro rồi bấm thử lại một lần nữa.';
 }
 
+/**
+ * Scale and quantize an RMS microphone level to a 2-decimal CSS custom property string.
+ *
+ * @param {number} rms
+ * @returns {string}
+ */
+export function formatAudioLevel(rms) {
+  const numeric = typeof rms === 'number' && Number.isFinite(rms) ? rms : 0;
+  const scaled = Math.min(1, Math.max(0, numeric * 6));
+  return scaled <= 0.005 ? '0' : scaled.toFixed(2);
+}
+
 export function initApp() {
   const els = {
     statusBanner: document.getElementById('status-banner'),
@@ -242,11 +254,111 @@ export function initApp() {
   let isSwitchingCamera = false;
   let ws = null;
   let stopPromise = null;
+  let cachedCameraOffPayload = null;
+  let pendingLevelStr = '0';
+  let appliedLevelStr = '0';
+  let levelRafId = null;
+  let subtitleRafId = null;
   let subtitleState = {
     assistantTurnActive: false,
     usesOutputTranscript: false,
     subtitleText: '',
   };
+
+  function setText(el, value) {
+    if (el && el.textContent !== value) {
+      el.textContent = value;
+    }
+  }
+
+  function setDataset(el, key, value) {
+    if (el && el.dataset[key] !== value) {
+      el.dataset[key] = value;
+    }
+  }
+
+  function setHidden(el, hidden) {
+    const next = Boolean(hidden);
+    if (el && el.hidden !== next) {
+      el.hidden = next;
+    }
+  }
+
+  function setDisabled(el, disabled) {
+    const next = Boolean(disabled);
+    if (el && el.disabled !== next) {
+      el.disabled = next;
+    }
+  }
+
+  function setAttr(el, name, value) {
+    if (el && el.getAttribute(name) !== value) {
+      el.setAttribute(name, value);
+    }
+  }
+
+  function flushLevelUpdate() {
+    levelRafId = null;
+    if (pendingLevelStr !== appliedLevelStr) {
+      els.callBtn.style.setProperty('--level', pendingLevelStr);
+      appliedLevelStr = pendingLevelStr;
+    }
+  }
+
+  function scheduleLevelUpdate(nextLevelStr) {
+    pendingLevelStr = nextLevelStr;
+    if (pendingLevelStr === appliedLevelStr) {
+      if (levelRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(levelRafId);
+        levelRafId = null;
+      }
+      return;
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      flushLevelUpdate();
+      return;
+    }
+    if (levelRafId === null) {
+      levelRafId = requestAnimationFrame(flushLevelUpdate);
+    }
+  }
+
+  function flushSubtitleDom() {
+    subtitleRafId = null;
+    setText(els.subtitleText, subtitleState.subtitleText);
+    setDataset(els.subtitleText, 'empty', 'false');
+    if (els.subtitleText.scrollHeight > els.subtitleText.clientHeight) {
+      els.subtitleText.scrollTop = els.subtitleText.scrollHeight;
+    }
+  }
+
+  function scheduleSubtitleFlush() {
+    if (typeof requestAnimationFrame !== 'function') {
+      flushSubtitleDom();
+      return;
+    }
+    if (subtitleRafId === null) {
+      subtitleRafId = requestAnimationFrame(flushSubtitleDom);
+    }
+  }
+
+  function cancelPendingFrames({ flushSubtitles = false } = {}) {
+    if (levelRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(levelRafId);
+      }
+      levelRafId = null;
+    }
+    if (subtitleRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(subtitleRafId);
+      }
+      subtitleRafId = null;
+      if (flushSubtitles) {
+        flushSubtitleDom();
+      }
+    }
+  }
 
   const audioEngine = new VoiceAudioEngine({
     onPcmChunk(chunk) {
@@ -255,11 +367,11 @@ export function initApp() {
       }
     },
     onInputLevel(rms) {
-      const scaled =
+      const nextLevelStr =
         sessionState === 'active' && !isSearching && (!isPlaying || isBargeInActive)
-          ? Math.min(1, Math.max(0, rms * 6))
-          : 0;
-      els.callBtn.style.setProperty('--level', scaled.toFixed(3));
+          ? formatAudioLevel(rms)
+          : '0';
+      scheduleLevelUpdate(nextLevelStr);
     },
     onPlaybackStateChange(playing) {
       isPlaying = Boolean(playing);
@@ -328,23 +440,30 @@ export function initApp() {
       return;
     }
 
-    const frame = createCameraOffFrame();
-    if (!frame) {
-      return;
+    if (!cachedCameraOffPayload) {
+      const frame = createCameraOffFrame();
+      if (!frame) {
+        return;
+      }
+      cachedCameraOffPayload = JSON.stringify({
+        type: 'video_frame',
+        mimeType: frame.mimeType,
+        data: frame.data,
+      });
     }
 
-    ws.send(JSON.stringify({ type: 'video_frame', mimeType: frame.mimeType, data: frame.data }));
+    ws.send(cachedCameraOffPayload);
   }
 
   function showNotice(message, kind = 'info') {
-    els.noticeText.textContent = message;
-    els.noticeBanner.dataset.kind = kind;
-    els.noticeBanner.hidden = false;
+    setText(els.noticeText, message);
+    setDataset(els.noticeBanner, 'kind', kind);
+    setHidden(els.noticeBanner, false);
   }
 
   function hideNotice() {
-    els.noticeBanner.hidden = true;
-    els.noticeText.textContent = '';
+    setHidden(els.noticeBanner, true);
+    setText(els.noticeText, '');
   }
 
   function syncUi() {
@@ -355,67 +474,48 @@ export function initApp() {
       isBargeInActive,
       isCameraActive,
     });
-    els.statusBanner.dataset.state = status.state;
-    els.statusText.textContent = status.statusText;
+    setDataset(els.statusBanner, 'state', status.state);
+    setText(els.statusText, status.statusText);
 
-    els.callBtn.dataset.state = status.state;
-    els.callBtnLabel.textContent = status.buttonLabel;
-    els.callBtnHint.textContent = status.buttonHint;
-    els.callBtn.disabled = sessionState === 'stopping';
+    setDataset(els.callBtn, 'state', status.state);
+    setText(els.callBtnLabel, status.buttonLabel);
+    setText(els.callBtnHint, status.buttonHint);
+    setDisabled(els.callBtn, sessionState === 'stopping');
 
-    if (els.iconMic) {
-      els.iconMic.hidden = status.showStopIcon;
-    }
-    if (els.iconStop) {
-      els.iconStop.hidden = !status.showStopIcon;
-    }
+    setHidden(els.iconMic, status.showStopIcon);
+    setHidden(els.iconStop, !status.showStopIcon);
 
     if (sessionState !== 'active' || isSearching || (isPlaying && !isBargeInActive)) {
-      els.callBtn.style.setProperty('--level', '0');
+      scheduleLevelUpdate('0');
     }
 
     const showCameraPanel = isCameraActive || isSwitchingCamera;
-    if (els.cameraPanel) {
-      els.cameraPanel.hidden = !showCameraPanel;
-    }
-    if (els.cameraPreview) {
-      els.cameraPreview.dataset.mirrored = cameraFacingMode === 'user' ? 'true' : 'false';
-    }
-    if (els.cameraBadge) {
-      const isStreaming = isCameraActive && sessionState === 'active';
-      els.cameraBadge.dataset.streaming = isStreaming ? 'true' : 'false';
-      if (els.cameraBadgeText) {
-        els.cameraBadgeText.textContent = isStreaming
-          ? 'Đang chia sẻ camera'
-          : 'Xem trước camera';
-      }
-    }
-    if (els.cameraSwitchBtn) {
-      els.cameraSwitchBtn.hidden = !(canSwitchCamera && showCameraPanel);
-      els.cameraSwitchBtn.disabled = isCameraBusy || sessionState === 'stopping';
-    }
-    if (els.cameraBtn) {
-      els.cameraBtn.dataset.active = isCameraActive ? 'true' : 'false';
-      els.cameraBtn.setAttribute('aria-pressed', isCameraActive ? 'true' : 'false');
-      els.cameraBtn.disabled = isCameraBusy || sessionState === 'stopping';
-    }
-    if (els.iconCameraOn) {
-      els.iconCameraOn.hidden = isCameraActive;
-    }
-    if (els.iconCameraOff) {
-      els.iconCameraOff.hidden = !isCameraActive;
-    }
-    if (els.cameraBtnLabel) {
-      els.cameraBtnLabel.textContent =
-        isCameraBusy && !isCameraActive
-          ? 'Đang mở...'
-          : isCameraActive
-            ? 'Tắt camera'
-            : 'Bật camera';
-    }
-    if (els.cameraBtnHint) {
-      els.cameraBtnHint.textContent = isCameraActive ? 'Đang bật' : 'Cho trợ lý nhìn thấy';
-    }
+    setHidden(els.cameraPanel, !showCameraPanel);
+    setDataset(els.cameraPreview, 'mirrored', cameraFacingMode === 'user' ? 'true' : 'false');
+
+    const isStreaming = isCameraActive && sessionState === 'active';
+    setDataset(els.cameraBadge, 'streaming', isStreaming ? 'true' : 'false');
+    setText(els.cameraBadgeText, isStreaming ? 'Đang chia sẻ camera' : 'Xem trước camera');
+
+    setHidden(els.cameraSwitchBtn, !(canSwitchCamera && showCameraPanel));
+    setDisabled(els.cameraSwitchBtn, isCameraBusy || sessionState === 'stopping');
+
+    setDataset(els.cameraBtn, 'active', isCameraActive ? 'true' : 'false');
+    setAttr(els.cameraBtn, 'aria-pressed', isCameraActive ? 'true' : 'false');
+    setDisabled(els.cameraBtn, isCameraBusy || sessionState === 'stopping');
+
+    setHidden(els.iconCameraOn, isCameraActive);
+    setHidden(els.iconCameraOff, !isCameraActive);
+
+    setText(
+      els.cameraBtnLabel,
+      isCameraBusy && !isCameraActive
+        ? 'Đang mở...'
+        : isCameraActive
+          ? 'Tắt camera'
+          : 'Bật camera',
+    );
+    setText(els.cameraBtnHint, isCameraActive ? 'Đang bật' : 'Cho trợ lý nhìn thấy');
   }
 
   function appendAssistantSubtitle(delta, source) {
@@ -424,9 +524,7 @@ export function initApp() {
       return;
     }
     subtitleState = nextState;
-    els.subtitleText.textContent = subtitleState.subtitleText;
-    els.subtitleText.dataset.empty = 'false';
-    els.subtitleText.scrollTop = els.subtitleText.scrollHeight;
+    scheduleSubtitleFlush();
   }
 
   function endAssistantTurn() {
@@ -664,6 +762,7 @@ export function initApp() {
 
       cameraEngine.stop();
       await audioEngine.stop();
+      cancelPendingFrames({ flushSubtitles: true });
       endAssistantTurn();
       isSearching = false;
       isPlaying = false;
@@ -735,6 +834,7 @@ export function initApp() {
   }
 
   window.addEventListener('beforeunload', () => {
+    cancelPendingFrames({ flushSubtitles: false });
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({ type: 'stop' }));

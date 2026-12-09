@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -26,7 +27,10 @@ async fn main() -> Result<()> {
 
     let listener = TcpListener::bind(listen_addr)
         .await
-        .with_context(|| format!("Failed to bind TCP listener on {listen_addr}"))?;
+        .with_context(|| format!("Failed to bind TCP listener on {listen_addr}"))?
+        .tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
 
     tracing::info!("Listening on http://{listen_addr}");
 

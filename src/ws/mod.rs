@@ -1,12 +1,14 @@
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use base64::read::DecoderReader;
 use chrono::{DateTime, Local};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -23,9 +25,12 @@ use crate::gemini::protocol::{
 use crate::tavily::TavilyClient;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const CHANNEL_CAPACITY: usize = 64;
 const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_VIDEO_FRAME_BASE64_LEN: usize = MAX_VIDEO_FRAME_BYTES.div_ceil(3) * 4;
+const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Control messages sent from the browser client to the backend over WebSocket.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -96,8 +101,11 @@ enum StartWaitOutcome {
 }
 
 enum GeminiCommand {
-    AudioPcm(Vec<u8>),
-    VideoFrame { mime_type: String, data: Vec<u8> },
+    AudioPcm(Bytes),
+    VideoFrame {
+        mime_type: &'static str,
+        base64_data: String,
+    },
     AudioStreamEnd,
     Text(String),
     ToolResponse(Vec<FunctionResponsePayload>),
@@ -109,7 +117,9 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_CLIENT_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_CLIENT_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 /// Augment the base system instruction with current local date/time and, when enabled,
@@ -199,8 +209,8 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         web_search_enabled,
     };
     if send_server_event(&mut socket, &ready_msg).await.is_err() {
-        let _ = gemini_tx.close().await;
-        let _ = socket.close().await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
         return;
     }
 
@@ -233,7 +243,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
 
     let _ = tokio::join!(inbound_handle, outbound_handle);
 
-    let _ = gemini_cmd_tx.send(GeminiCommand::Close).await;
+    let _ = gemini_cmd_tx.try_send(GeminiCommand::Close);
     drop(gemini_cmd_tx);
     drop(ws_out_tx);
 
@@ -291,29 +301,50 @@ async fn run_gemini_writer_loop(
 ) {
     while let Some(cmd) = cmd_rx.recv().await {
         let result = match cmd {
-            GeminiCommand::AudioPcm(pcm) => gemini_tx.send_audio_pcm(&pcm).await,
-            GeminiCommand::VideoFrame { mime_type, data } => {
-                gemini_tx.send_video_frame(&mime_type, &data).await
+            GeminiCommand::AudioPcm(pcm) => {
+                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_audio_pcm(&pcm)).await
             }
-            GeminiCommand::AudioStreamEnd => gemini_tx.send_audio_stream_end().await,
-            GeminiCommand::Text(text) => gemini_tx.send_text(&text).await,
+            GeminiCommand::VideoFrame {
+                mime_type,
+                base64_data,
+            } => {
+                tokio::time::timeout(
+                    WRITE_TIMEOUT,
+                    gemini_tx.send_video_frame_base64(mime_type, &base64_data),
+                )
+                .await
+            }
+            GeminiCommand::AudioStreamEnd => {
+                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_audio_stream_end()).await
+            }
+            GeminiCommand::Text(text) => {
+                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_text(&text)).await
+            }
             GeminiCommand::ToolResponse(responses) => {
-                gemini_tx.send_tool_response(&responses).await
+                tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_tool_response(&responses)).await
             }
             GeminiCommand::Close => {
-                let _ = gemini_tx.close().await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
                 return;
             }
         };
 
-        if let Err(err) = result {
-            tracing::debug!(error = %err, "Failed to send command to Gemini Live session");
-            let _ = shutdown_tx.send(true);
-            break;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "Failed to send command to Gemini Live session");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            Err(_) => {
+                tracing::debug!("Timed out sending command to Gemini Live session");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
         }
     }
 
-    let _ = gemini_tx.close().await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
 }
 
 async fn run_ws_writer_loop(
@@ -322,14 +353,26 @@ async fn run_ws_writer_loop(
     shutdown_tx: watch::Sender<bool>,
 ) {
     while let Some(msg) = out_rx.recv().await {
-        if ws_tx.send(msg).await.is_err() {
-            let _ = shutdown_tx.send(true);
-            break;
+        match tokio::time::timeout(WRITE_TIMEOUT, ws_tx.send(msg)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "Failed to send message to browser WebSocket");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
+            Err(_) => {
+                tracing::debug!("Timed out sending message to browser WebSocket");
+                let _ = shutdown_tx.send(true);
+                break;
+            }
         }
     }
 
-    let _ = ws_tx.send(Message::Close(None)).await;
-    let _ = ws_tx.close().await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = ws_tx.send(Message::Close(None)).await;
+        let _ = ws_tx.close().await;
+    })
+    .await;
 }
 
 async fn run_outbound_loop(
@@ -556,7 +599,7 @@ async fn run_inbound_loop(
             Some(Ok(Message::Binary(pcm_bytes))) => {
                 if !pcm_bytes.is_empty()
                     && gemini_cmd_tx
-                        .send(GeminiCommand::AudioPcm(pcm_bytes.to_vec()))
+                        .send(GeminiCommand::AudioPcm(pcm_bytes))
                         .await
                         .is_err()
                 {
@@ -579,11 +622,12 @@ async fn run_inbound_loop(
                         }
                     }
                     Ok(ClientControlMessage::VideoFrame { mime_type, data }) => {
-                        match decode_and_validate_video_frame(&mime_type, &data) {
-                            Ok((mime_type, data)) => {
-                                match gemini_cmd_tx
-                                    .try_send(GeminiCommand::VideoFrame { mime_type, data })
-                                {
+                        match validate_video_frame(&mime_type, data) {
+                            Ok((mime_type, base64_data)) => {
+                                match gemini_cmd_tx.try_send(GeminiCommand::VideoFrame {
+                                    mime_type,
+                                    base64_data,
+                                }) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
                                         tracing::debug!(
@@ -627,17 +671,20 @@ async fn run_inbound_loop(
     }
 }
 
-fn decode_and_validate_video_frame(
+fn validate_video_frame(
     mime_type: &str,
-    base64_data: &str,
-) -> Result<(String, Vec<u8>), &'static str> {
-    let normalized_mime = mime_type.trim().to_ascii_lowercase();
-    if !matches!(
-        normalized_mime.as_str(),
-        "image/jpeg" | "image/png" | "image/webp"
-    ) {
+    base64_data: String,
+) -> Result<(&'static str, String), &'static str> {
+    let trimmed_mime = mime_type.trim();
+    let normalized_mime = if trimmed_mime.eq_ignore_ascii_case("image/jpeg") {
+        "image/jpeg"
+    } else if trimmed_mime.eq_ignore_ascii_case("image/png") {
+        "image/png"
+    } else if trimmed_mime.eq_ignore_ascii_case("image/webp") {
+        "image/webp"
+    } else {
         return Err("unsupported video frame mimeType");
-    }
+    };
 
     let trimmed_data = base64_data.trim();
     if trimmed_data.is_empty() {
@@ -647,17 +694,32 @@ fn decode_and_validate_video_frame(
         return Err("video frame base64 payload exceeds maximum length");
     }
 
-    let decoded = STANDARD
-        .decode(trimmed_data)
-        .map_err(|_| "invalid base64 video frame payload")?;
-    if decoded.is_empty() {
+    let mut reader = DecoderReader::new(trimmed_data.as_bytes(), &STANDARD);
+    let mut scratch = [0_u8; 4096];
+    let mut decoded_len = 0_usize;
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                decoded_len = decoded_len.saturating_add(n);
+                if decoded_len > MAX_VIDEO_FRAME_BYTES {
+                    return Err("decoded video frame exceeds maximum byte size");
+                }
+            }
+            Err(_) => return Err("invalid base64 video frame payload"),
+        }
+    }
+    if decoded_len == 0 {
         return Err("decoded video frame payload is empty");
     }
-    if decoded.len() > MAX_VIDEO_FRAME_BYTES {
-        return Err("decoded video frame exceeds maximum byte size");
-    }
 
-    Ok((normalized_mime, decoded))
+    let owned_trimmed = if trimmed_data.len() == base64_data.len() {
+        base64_data
+    } else {
+        trimmed_data.to_string()
+    };
+
+    Ok((normalized_mime, owned_trimmed))
 }
 
 fn map_gemini_event(event: GeminiEvent) -> Option<Message> {
@@ -683,9 +745,9 @@ fn map_gemini_event(event: GeminiEvent) -> Option<Message> {
 
 async fn send_server_event(socket: &mut WebSocket, event: &ServerEventMessage) -> Result<(), ()> {
     let payload = serde_json::to_string(event).map_err(|_| ())?;
-    socket
-        .send(Message::Text(payload.into()))
+    tokio::time::timeout(WRITE_TIMEOUT, socket.send(Message::Text(payload.into())))
         .await
+        .map_err(|_| ())?
         .map_err(|_| ())
 }
 
@@ -694,8 +756,13 @@ async fn send_error_and_close(socket: &mut WebSocket, message: &str) -> Result<(
         message: message.to_string(),
     };
     let _ = send_server_event(socket, &err_event).await;
-    let _ = socket.send(Message::Close(None)).await;
-    socket.close().await.map_err(|_| ())
+    tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = socket.send(Message::Close(None)).await;
+        socket.close().await
+    })
+    .await
+    .map_err(|_| ())?
+    .map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -705,6 +772,7 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::routing::post;
     use axum::{Json, Router};
+    use base64::Engine;
     use chrono::TimeZone;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -1413,47 +1481,49 @@ mod tests {
     }
 
     #[test]
-    fn decode_and_validate_video_frame_accepts_valid_and_rejects_invalid_inputs() {
+    fn validate_video_frame_accepts_valid_and_rejects_invalid_inputs() {
         let payload = vec![0xFF_u8, 0xD8, 0xFF, 0xE0];
         let encoded = STANDARD.encode(&payload);
 
         assert_eq!(
-            decode_and_validate_video_frame("  IMAGE/JPEG ", &encoded),
-            Ok(("image/jpeg".to_string(), payload.clone()))
+            validate_video_frame("  IMAGE/JPEG ", encoded.clone()),
+            Ok(("image/jpeg", encoded.clone()))
         );
         assert_eq!(
-            decode_and_validate_video_frame("image/png", &encoded),
-            Ok(("image/png".to_string(), payload.clone()))
+            validate_video_frame("image/png", encoded.clone()),
+            Ok(("image/png", encoded.clone()))
         );
         assert_eq!(
-            decode_and_validate_video_frame("image/webp", &encoded),
-            Ok(("image/webp".to_string(), payload))
+            validate_video_frame("image/webp", encoded.clone()),
+            Ok(("image/webp", encoded.clone()))
+        );
+        assert_eq!(
+            validate_video_frame("image/jpeg", format!("  {encoded}\n")),
+            Ok(("image/jpeg", encoded.clone()))
         );
 
-        assert!(decode_and_validate_video_frame("image/gif", &encoded).is_err());
-        assert!(decode_and_validate_video_frame("video/mp4", &encoded).is_err());
-        assert!(decode_and_validate_video_frame("image/jpeg", "   ").is_err());
-        assert!(decode_and_validate_video_frame("image/jpeg", "not!valid!base64").is_err());
+        assert!(validate_video_frame("image/gif", encoded.clone()).is_err());
+        assert!(validate_video_frame("video/mp4", encoded).is_err());
+        assert!(validate_video_frame("image/jpeg", "   ".to_string()).is_err());
+        assert!(validate_video_frame("image/jpeg", "not!valid!base64".to_string()).is_err());
 
         // Oversized before decode (string length guard).
         let huge_b64 = "A".repeat(MAX_VIDEO_FRAME_BASE64_LEN + 4);
-        assert!(decode_and_validate_video_frame("image/jpeg", &huge_b64).is_err());
+        assert!(validate_video_frame("image/jpeg", huge_b64).is_err());
 
         // Oversized after decode (decoded byte length guard: 1 MiB + 1 byte).
         let over_limit_bytes = vec![0xAB_u8; MAX_VIDEO_FRAME_BYTES + 1];
         let over_limit_b64 = STANDARD.encode(&over_limit_bytes);
         assert_eq!(over_limit_b64.len(), MAX_VIDEO_FRAME_BASE64_LEN);
-        assert!(decode_and_validate_video_frame("image/jpeg", &over_limit_b64).is_err());
+        assert!(validate_video_frame("image/jpeg", over_limit_b64).is_err());
 
         // Exactly at 1 MiB limit succeeds.
         let exact_limit_bytes = vec![0xAB_u8; MAX_VIDEO_FRAME_BYTES];
         let exact_limit_b64 = STANDARD.encode(&exact_limit_bytes);
         assert_eq!(
-            decode_and_validate_video_frame("image/jpeg", &exact_limit_b64)
-                .expect("1 MiB frame should be accepted")
-                .1
-                .len(),
-            MAX_VIDEO_FRAME_BYTES
+            validate_video_frame("image/jpeg", exact_limit_b64.clone())
+                .expect("1 MiB frame should be accepted"),
+            ("image/jpeg", exact_limit_b64)
         );
     }
 
@@ -1601,6 +1671,101 @@ mod tests {
             .await
             .expect("send stop");
         let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_rejects_oversized_frame_without_affecting_subsequent_session() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept gemini conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("gemini ws handshake");
+
+            let _setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (axum_addr, axum_handle) = spawn_axum_server(test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        ))
+        .await;
+
+        // 1. First client sends an oversized frame (> MAX_CLIENT_WS_MESSAGE_BYTES) and is closed.
+        let (mut bad_client, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect bad client");
+
+        let oversized_payload = vec![0x41_u8; MAX_CLIENT_WS_MESSAGE_BYTES + 1];
+        let _ = bad_client
+            .send(TungsteniteMessage::Binary(oversized_payload.into()))
+            .await;
+
+        let bad_next = tokio::time::timeout(Duration::from_secs(5), bad_client.next())
+            .await
+            .expect("oversized frame should close promptly");
+        match bad_next {
+            None | Some(Err(_)) | Some(Ok(TungsteniteMessage::Close(_))) => {}
+            Some(Ok(other)) => panic!("expected close or error for oversized frame, got {other:?}"),
+        }
+
+        // 2. Subsequent valid session on the same server succeeds cleanly.
+        let (mut good_client, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect good client");
+
+        good_client
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let ready_frame = good_client
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+        let ready_event: ServerEventMessage = match ready_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("ready json"),
+            other => panic!("expected text ready frame, got {other:?}"),
+        };
+        assert_eq!(
+            ready_event,
+            ServerEventMessage::Ready {
+                model: "gemini-4-live".to_string(),
+                voice: "Aoede".to_string(),
+                web_search_enabled: false,
+            }
+        );
+
+        good_client
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = good_client.next().await;
 
         mock_gemini_task.await.expect("mock gemini task");
         axum_handle.abort();
