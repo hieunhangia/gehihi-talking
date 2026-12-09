@@ -1,0 +1,597 @@
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+use crate::config::AppConfig;
+use crate::gemini::protocol::{
+    FunctionResponsePayload, GeminiEvent, build_audio_stream_end_message,
+    build_client_text_message, build_realtime_audio_message, build_setup_message,
+    build_tool_response_message, parse_server_message,
+};
+
+const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Configuration for establishing a Gemini Live WebSocket session.
+#[derive(Clone)]
+pub struct GeminiSessionConfig {
+    pub ws_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub voice: String,
+    pub system_instruction: String,
+    pub enable_web_search: bool,
+}
+
+impl fmt::Debug for GeminiSessionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeminiSessionConfig")
+            .field("ws_url", &self.ws_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model", &self.model)
+            .field("voice", &self.voice)
+            .field("system_instruction", &self.system_instruction)
+            .field("enable_web_search", &self.enable_web_search)
+            .finish()
+    }
+}
+
+impl From<&AppConfig> for GeminiSessionConfig {
+    fn from(cfg: &AppConfig) -> Self {
+        Self {
+            ws_url: cfg.gemini_ws_url.clone(),
+            api_key: cfg.gemini_api_key.clone(),
+            model: cfg.gemini_model.clone(),
+            voice: cfg.gemini_voice.clone(),
+            system_instruction: cfg.system_instruction.clone(),
+            enable_web_search: cfg.default_web_search_enabled(),
+        }
+    }
+}
+
+/// Outgoing WebSocket sender for a connected Gemini Live session.
+pub struct GeminiSender {
+    sink: SplitSink<WsStream, Message>,
+}
+
+impl GeminiSender {
+    /// Send a chunk of 16kHz PCM audio to Gemini.
+    pub async fn send_audio_pcm(&mut self, pcm_bytes: &[u8]) -> Result<()> {
+        let msg = build_realtime_audio_message(pcm_bytes);
+        self.send_json(&msg).await
+    }
+
+    /// Signal the end of the current user audio stream.
+    pub async fn send_audio_stream_end(&mut self) -> Result<()> {
+        let msg = build_audio_stream_end_message();
+        self.send_json(&msg).await
+    }
+
+    /// Send a completed user text turn to Gemini.
+    pub async fn send_text(&mut self, text: &str) -> Result<()> {
+        let msg = build_client_text_message(text);
+        self.send_json(&msg).await
+    }
+
+    /// Send one or more tool execution responses back to Gemini.
+    pub async fn send_tool_response(
+        &mut self,
+        responses: &[FunctionResponsePayload],
+    ) -> Result<()> {
+        let msg = build_tool_response_message(responses);
+        self.send_json(&msg).await
+    }
+
+    /// Gracefully close the WebSocket sink.
+    pub async fn close(&mut self) -> Result<()> {
+        self.sink
+            .send(Message::Close(None))
+            .await
+            .context("Failed to send WebSocket close frame")?;
+        self.sink
+            .close()
+            .await
+            .context("Failed to close WebSocket sink")
+    }
+
+    async fn send_json(&mut self, value: &serde_json::Value) -> Result<()> {
+        let payload =
+            serde_json::to_string(value).context("Failed to serialize Gemini client message")?;
+        self.sink
+            .send(Message::Text(payload.into()))
+            .await
+            .context("Failed to send WebSocket text message")
+    }
+}
+
+/// Incoming WebSocket receiver for a connected Gemini Live session.
+pub struct GeminiReceiver {
+    stream: SplitStream<WsStream>,
+    buffered_events: Vec<GeminiEvent>,
+}
+
+impl GeminiReceiver {
+    /// Receive the next non-empty batch of [`GeminiEvent`]s, or `None` on clean stream close.
+    pub async fn next_events(&mut self) -> Result<Option<Vec<GeminiEvent>>> {
+        if !self.buffered_events.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.buffered_events)));
+        }
+
+        loop {
+            match self.stream.next().await {
+                None => return Ok(None),
+                Some(Err(err)) => return Err(err).context("WebSocket receive error"),
+                Some(Ok(Message::Text(text))) => {
+                    let events = parse_server_message(text.as_bytes())?;
+                    if !events.is_empty() {
+                        return Ok(Some(events));
+                    }
+                }
+                Some(Ok(Message::Binary(bytes))) => {
+                    let events = parse_server_message(&bytes)?;
+                    if !events.is_empty() {
+                        return Ok(Some(events));
+                    }
+                }
+                Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+            }
+        }
+    }
+}
+
+/// Connect to the Gemini Live WebSocket endpoint, perform the `setup` handshake,
+/// and return split sender and receiver handles.
+pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender, GeminiReceiver)> {
+    let mut request = cfg
+        .ws_url
+        .as_str()
+        .into_client_request()
+        .context("Invalid Gemini WebSocket URL")?;
+
+    let api_key_header = HeaderValue::from_str(&cfg.api_key)
+        .map_err(|_| anyhow::anyhow!("Invalid Gemini API key header value"))?;
+    request
+        .headers_mut()
+        .insert("x-goog-api-key", api_key_header);
+
+    tracing::debug!(ws_url = %cfg.ws_url, model = %cfg.model, voice = %cfg.voice, "Connecting to Gemini Live WebSocket");
+
+    let (ws_stream, _response) = connect_async(request)
+        .await
+        .context("Failed to connect to Gemini Live WebSocket")?;
+
+    let (mut sink, mut stream) = ws_stream.split();
+
+    let setup_payload = serde_json::to_string(&build_setup_message(
+        &cfg.model,
+        &cfg.voice,
+        &cfg.system_instruction,
+        cfg.enable_web_search,
+    ))
+    .context("Failed to serialize Gemini setup message")?;
+
+    sink.send(Message::Text(setup_payload.into()))
+        .await
+        .context("Failed to send Gemini setup message")?;
+
+    let buffered_events = tokio::time::timeout(SETUP_TIMEOUT, wait_for_setup_complete(&mut stream))
+        .await
+        .context("Timed out waiting for Gemini setupComplete")??;
+
+    Ok((
+        GeminiSender { sink },
+        GeminiReceiver {
+            stream,
+            buffered_events,
+        },
+    ))
+}
+
+async fn wait_for_setup_complete(stream: &mut SplitStream<WsStream>) -> Result<Vec<GeminiEvent>> {
+    let mut buffered_events = Vec::new();
+
+    loop {
+        match stream.next().await {
+            None => bail!("Gemini WebSocket closed before setupComplete was received"),
+            Some(Err(err)) => {
+                return Err(err).context("WebSocket error while waiting for setupComplete");
+            }
+            Some(Ok(Message::Close(frame))) => {
+                bail!("{}", format_close_error(frame.as_ref()));
+            }
+            Some(Ok(Message::Text(text))) => {
+                let events = parse_server_message(text.as_bytes())?;
+                if let Some(pos) = events
+                    .iter()
+                    .position(|ev| matches!(ev, GeminiEvent::SetupComplete))
+                {
+                    for (idx, ev) in events.into_iter().enumerate() {
+                        if idx != pos {
+                            buffered_events.push(ev);
+                        }
+                    }
+                    return Ok(buffered_events);
+                }
+                buffered_events.extend(events);
+            }
+            Some(Ok(Message::Binary(bytes))) => {
+                let events = parse_server_message(&bytes)?;
+                if let Some(pos) = events
+                    .iter()
+                    .position(|ev| matches!(ev, GeminiEvent::SetupComplete))
+                {
+                    for (idx, ev) in events.into_iter().enumerate() {
+                        if idx != pos {
+                            buffered_events.push(ev);
+                        }
+                    }
+                    return Ok(buffered_events);
+                }
+                buffered_events.extend(events);
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => continue,
+        }
+    }
+}
+
+fn format_close_error(frame: Option<&CloseFrame>) -> String {
+    match frame {
+        Some(close) if !close.reason.is_empty() => format!(
+            "Gemini WebSocket closed before setupComplete (code: {}, reason: {})",
+            close.code, close.reason
+        ),
+        Some(close) => format!(
+            "Gemini WebSocket closed before setupComplete (code: {})",
+            close.code
+        ),
+        None => "Gemini WebSocket closed before setupComplete without close frame".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_hdr_async;
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
+    use crate::gemini::protocol::{FunctionCall, WEB_SEARCH_TOOL_NAME};
+
+    fn test_config(ws_url: String) -> GeminiSessionConfig {
+        GeminiSessionConfig {
+            ws_url,
+            api_key: "secret-test-api-key".to_string(),
+            model: "gemini-4-live".to_string(),
+            voice: "Aoede".to_string(),
+            system_instruction: "Be brief.".to_string(),
+            enable_web_search: true,
+        }
+    }
+
+    #[test]
+    fn debug_redacts_api_key_and_converts_from_app_config() {
+        let app_cfg = AppConfig {
+            gemini_api_key: "secret-key-abc".to_string(),
+            gemini_model: "gemini-4-live".to_string(),
+            gemini_voice: "Aoede".to_string(),
+            gemini_ws_url: "wss://example.com/ws".to_string(),
+            server_addr: "127.0.0.1:3000".parse().unwrap(),
+            system_instruction: "Hello".to_string(),
+            tavily_api_key: Some("tvly-key".to_string()),
+            tavily_api_url: "https://api.tavily.com/search".to_string(),
+            enable_web_search: false,
+        };
+
+        let session_cfg = GeminiSessionConfig::from(&app_cfg);
+        assert_eq!(session_cfg.ws_url, "wss://example.com/ws");
+        assert_eq!(session_cfg.api_key, "secret-key-abc");
+        assert!(!session_cfg.enable_web_search);
+
+        let debug_str = format!("{session_cfg:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("secret-key-abc"));
+
+        let mut enabled_cfg = app_cfg.clone();
+        enabled_cfg.enable_web_search = true;
+        assert!(GeminiSessionConfig::from(&enabled_cfg).enable_web_search);
+
+        enabled_cfg.tavily_api_key = None;
+        assert!(!GeminiSessionConfig::from(&enabled_cfg).enable_web_search);
+    }
+
+    #[tokio::test]
+    async fn connect_session_sends_setup_and_streams_events_with_binary_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws listener");
+        let addr = listener.local_addr().expect("get local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut captured_api_key: Option<String> = None;
+
+            let mut ws = accept_hdr_async(stream, |req: &Request, res: Response| {
+                captured_api_key = req
+                    .headers()
+                    .get("x-goog-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                Ok(res)
+            })
+            .await
+            .expect("ws handshake");
+
+            assert_eq!(captured_api_key.as_deref(), Some("secret-test-api-key"));
+
+            // Receive and validate setup message.
+            let setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
+            let setup_json: Value = match setup_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid setup json"),
+                other => panic!("expected text setup frame, got {other:?}"),
+            };
+            assert_eq!(setup_json["setup"]["model"], json!("models/gemini-4-live"));
+            assert_eq!(
+                setup_json["setup"]["systemInstruction"]["parts"][0]["text"],
+                json!("Be brief.")
+            );
+            assert_eq!(
+                setup_json["setup"]["tools"][0]["functionDeclarations"][0]["name"],
+                json!(WEB_SEARCH_TOOL_NAME)
+            );
+
+            // Reply with setupComplete inside a Binary WebSocket frame.
+            ws.send(Message::Binary(br#"{"setupComplete":{}}"#.to_vec().into()))
+                .await
+                .expect("send binary setupComplete");
+
+            // Receive client audio frame.
+            let audio_frame = ws.next().await.expect("audio frame").expect("valid frame");
+            let audio_json: Value = match audio_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid audio json"),
+                other => panic!("expected text audio frame, got {other:?}"),
+            };
+            assert_eq!(
+                audio_json["realtimeInput"]["audio"]["mimeType"],
+                json!("audio/pcm;rate=16000")
+            );
+            assert_eq!(
+                audio_json["realtimeInput"]["audio"]["data"],
+                json!(STANDARD.encode([1_u8, 2, 3, 4]))
+            );
+
+            // Receive client text turn.
+            let text_frame = ws.next().await.expect("text frame").expect("valid frame");
+            let text_json: Value = match text_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid text json"),
+                other => panic!("expected text turn frame, got {other:?}"),
+            };
+            assert_eq!(
+                text_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!("Hello Gemini")
+            );
+            assert_eq!(text_json["clientContent"]["turnComplete"], json!(true));
+
+            // Send toolCall and toolCallCancellation frames.
+            let tool_call_payload = serde_json::to_string(&json!({
+                "toolCall": {
+                    "functionCalls": [
+                        {
+                            "id": "call-1",
+                            "name": "web_search",
+                            "args": { "query": "weather in Paris" }
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+            ws.send(Message::Text(tool_call_payload.into()))
+                .await
+                .expect("send toolCall");
+
+            // Receive toolResponse from client.
+            let tool_resp_frame = ws
+                .next()
+                .await
+                .expect("toolResponse frame")
+                .expect("valid frame");
+            let tool_resp_json: Value = match tool_resp_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid toolResponse json"),
+                other => panic!("expected text toolResponse frame, got {other:?}"),
+            };
+            assert_eq!(
+                tool_resp_json,
+                json!({
+                    "toolResponse": {
+                        "functionResponses": [
+                            {
+                                "id": "call-1",
+                                "name": "web_search",
+                                "response": { "answer": "Sunny" }
+                            }
+                        ]
+                    }
+                })
+            );
+
+            // Send back audio chunk + outputTranscription + interrupted + turnComplete.
+            let reply_pcm = vec![9_u8, 8, 7, 6];
+            let server_payload = serde_json::to_vec(&json!({
+                "serverContent": {
+                    "interrupted": true,
+                    "modelTurn": {
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "audio/pcm;rate=24000",
+                                    "data": STANDARD.encode(&reply_pcm)
+                                }
+                            }
+                        ]
+                    },
+                    "outputTranscription": { "text": "Hi user" },
+                    "turnComplete": true
+                }
+            }))
+            .unwrap();
+            ws.send(Message::Binary(server_payload.into()))
+                .await
+                .expect("send server response");
+
+            // Wait for client close.
+            let _ = ws.next().await;
+        });
+
+        let cfg = test_config(format!("ws://{addr}"));
+        let (mut sender, mut receiver) = connect_session(&cfg).await.expect("connect_session");
+
+        sender
+            .send_audio_pcm(&[1, 2, 3, 4])
+            .await
+            .expect("send audio");
+        sender.send_text("Hello Gemini").await.expect("send text");
+
+        let tool_events = receiver
+            .next_events()
+            .await
+            .expect("receive toolCall events")
+            .expect("non-empty toolCall batch");
+        assert_eq!(
+            tool_events,
+            vec![GeminiEvent::ToolCall {
+                function_calls: vec![FunctionCall {
+                    id: Some("call-1".to_string()),
+                    name: "web_search".to_string(),
+                    args: json!({ "query": "weather in Paris" }),
+                }],
+            }]
+        );
+
+        sender
+            .send_tool_response(&[FunctionResponsePayload {
+                id: Some("call-1".to_string()),
+                name: "web_search".to_string(),
+                response: json!({ "answer": "Sunny" }),
+            }])
+            .await
+            .expect("send tool response");
+
+        let events = receiver
+            .next_events()
+            .await
+            .expect("receive events")
+            .expect("non-empty batch");
+
+        assert_eq!(
+            events,
+            vec![
+                GeminiEvent::Interrupted,
+                GeminiEvent::AudioChunk {
+                    mime_type: "audio/pcm;rate=24000".to_string(),
+                    pcm_data: vec![9, 8, 7, 6],
+                },
+                GeminiEvent::OutputTranscript {
+                    text: "Hi user".to_string(),
+                },
+                GeminiEvent::TurnComplete,
+            ]
+        );
+
+        sender.close().await.expect("close sender");
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn connect_session_returns_close_error_without_leaking_api_key() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws listener");
+        let addr = listener.local_addr().expect("get local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws handshake");
+
+            // Read setup message then immediately close with reason.
+            let _ = ws.next().await;
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "invalid model".into(),
+            })))
+            .await
+            .expect("send close");
+        });
+
+        let cfg = test_config(format!("ws://{addr}"));
+        let err = match connect_session(&cfg).await {
+            Ok(_) => panic!("expected error on early close"),
+            Err(err) => err,
+        };
+        let err_msg = format!("{err:#}");
+
+        assert!(
+            err_msg.contains("invalid model"),
+            "expected close reason in error, got: {err_msg}"
+        );
+        assert!(
+            !err_msg.contains(&cfg.api_key),
+            "error message must not leak api_key"
+        );
+
+        server_task.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn connect_session_omits_tools_when_web_search_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws listener");
+        let addr = listener.local_addr().expect("get local addr");
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept client");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws handshake");
+
+            let setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
+            let setup_json: Value = match setup_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid setup json"),
+                other => panic!("expected text setup frame, got {other:?}"),
+            };
+            assert!(
+                setup_json["setup"].get("tools").is_none(),
+                "tools must be omitted when enable_web_search is false"
+            );
+
+            ws.send(Message::Text(r#"{"setupComplete":{}}"#.to_string().into()))
+                .await
+                .expect("send setupComplete");
+            let _ = ws.next().await;
+        });
+
+        let mut cfg = test_config(format!("ws://{addr}"));
+        cfg.enable_web_search = false;
+        let (mut sender, _receiver) = connect_session(&cfg)
+            .await
+            .expect("connect_session with search disabled");
+        sender.close().await.expect("close sender");
+        server_task.await.expect("server task");
+    }
+}

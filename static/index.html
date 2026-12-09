@@ -1,14 +1,52 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>gehihi-talking</title>
+  <title>gehihi-talking — Trò chuyện giọng nói</title>
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <main>
-    <h1>gehihi-talking</h1>
-    <p>Backend foundation is running.</p>
-  </main>
+  <div class="app-shell">
+    <header class="status-header">
+      <div id="status-banner" class="status-banner" data-state="idle" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="status-text" class="status-text">Sẵn sàng nói chuyện</span>
+      </div>
+    </header>
+
+    <div id="notice-banner" class="notice-banner" data-kind="info" role="alert" hidden>
+      <span id="notice-text" class="notice-text"></span>
+      <button id="notice-dismiss" class="notice-dismiss" type="button">
+        Đóng
+      </button>
+    </div>
+
+    <main class="subtitle-stage">
+      <section id="subtitle-card" class="subtitle-card" aria-live="polite" aria-atomic="false">
+        <p id="subtitle-label" class="subtitle-label">Trợ lý trả lời</p>
+        <div id="subtitle-text" class="subtitle-text" data-empty="true">Bấm nút bên dưới rồi nói chuyện tự nhiên. Lời trả lời sẽ hiện chữ lớn ở đây.</div>
+      </section>
+    </main>
+
+    <footer class="action-stage">
+      <button id="call-btn" class="call-btn" type="button" data-state="idle" style="--level: 0;">
+        <span class="call-btn-icon" aria-hidden="true">
+          <svg class="icon-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+            <line x1="12" y1="19" x2="12" y2="22" />
+          </svg>
+          <svg class="icon-stop" viewBox="0 0 24 24" fill="currentColor" hidden>
+            <rect x="6" y="6" width="12" height="12" rx="2.5" />
+          </svg>
+        </span>
+        <span id="call-btn-label" class="call-btn-label">Bấm để nói</span>
+        <span id="call-btn-hint" class="call-btn-hint">Chạm 1 lần để bắt đầu</span>
+      </button>
+    </footer>
+  </div>
+
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

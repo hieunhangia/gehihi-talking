@@ -1,0 +1,517 @@
+import { VoiceAudioEngine } from './audio/audio-engine.js';
+
+const FALLBACK_CONFIG = {
+  model: 'gemini-4-live',
+  defaultVoice: 'Aoede',
+  defaultSystemInstruction:
+    'Bạn là trợ lý giọng nói lịch sự, thân thiện. Khi nói tiếng Việt, hãy xưng "tôi" và gọi người dùng là "bạn". Trả lời ngắn gọn, rõ ràng bằng câu ngắn và từ ngữ đời thường, tránh thuật ngữ chuyên môn, ký hiệu markdown, gạch đầu dòng hay đường link.',
+  webSearchAvailable: false,
+  defaultEnableWebSearch: false,
+  voices: ['Aoede', 'Charon', 'Fenrir', 'Kore', 'Puck', 'Leda', 'Orus', 'Zephyr'],
+};
+
+/**
+ * Append an incremental transcript delta without introducing awkward double spaces
+ * or breaking sub-word fragments.
+ *
+ * @param {string} existing
+ * @param {string} delta
+ * @returns {string}
+ */
+export function appendTranscriptChunk(existing, delta) {
+  const base = typeof existing === 'string' ? existing : '';
+  const chunk = typeof delta === 'string' ? delta : '';
+
+  if (!chunk) {
+    return base;
+  }
+  if (!base) {
+    return chunk.replace(/^\s+/, '');
+  }
+  if (/\s$/.test(base) && /^\s/.test(chunk)) {
+    return base + chunk.replace(/^\s+/, '');
+  }
+  return base + chunk;
+}
+
+/**
+ * Derive status banner and primary call button copy/state from session flags.
+ *
+ * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean }} flags
+ * @returns {{ state: string, statusText: string, buttonLabel: string, buttonHint: string, showStopIcon: boolean }}
+ */
+export function deriveUiStatus({ sessionState, isPlaying = false, isSearching = false }) {
+  if (sessionState === 'connecting') {
+    return {
+      state: 'connecting',
+      statusText: 'Đang kết nối...',
+      buttonLabel: 'Hủy kết nối',
+      buttonHint: 'Vui lòng chờ một chút',
+      showStopIcon: true,
+    };
+  }
+  if (sessionState === 'stopping') {
+    return {
+      state: 'stopping',
+      statusText: 'Đang tắt...',
+      buttonLabel: 'Đang tắt...',
+      buttonHint: 'Vui lòng chờ...',
+      showStopIcon: true,
+    };
+  }
+  if (sessionState === 'active') {
+    if (isSearching) {
+      return {
+        state: 'searching',
+        statusText: 'Đang tra cứu thông tin...',
+        buttonLabel: 'Bấm để dừng',
+        buttonHint: 'Chạm 1 lần để kết thúc',
+        showStopIcon: true,
+      };
+    }
+    if (isPlaying) {
+      return {
+        state: 'speaking',
+        statusText: 'Trợ lý đang trả lời...',
+        buttonLabel: 'Bấm để dừng',
+        buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
+        showStopIcon: true,
+      };
+    }
+    return {
+      state: 'listening',
+      statusText: 'Đang nghe bạn nói...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Nói tự nhiên, chạm để dừng',
+      showStopIcon: true,
+    };
+  }
+  return {
+    state: 'idle',
+    statusText: 'Sẵn sàng nói chuyện',
+    buttonLabel: 'Bấm để nói',
+    buttonHint: 'Chạm 1 lần để bắt đầu',
+    showStopIcon: false,
+  };
+}
+
+/**
+ * Advance the single-turn assistant subtitle state for an incoming transcript delta.
+ *
+ * @param {{ assistantTurnActive: boolean, usesOutputTranscript: boolean, subtitleText: string }} state
+ * @param {string} delta
+ * @param {'output_transcript' | 'text_delta'} source
+ * @returns {{ assistantTurnActive: boolean, usesOutputTranscript: boolean, subtitleText: string }}
+ */
+export function updateSubtitleState(state, delta, source) {
+  if (typeof delta !== 'string' || delta.length === 0) {
+    return state;
+  }
+  if (state.assistantTurnActive && source === 'text_delta' && state.usesOutputTranscript) {
+    return state;
+  }
+
+  const baseText = state.assistantTurnActive ? state.subtitleText : '';
+  const usesOutputTranscript = state.assistantTurnActive
+    ? state.usesOutputTranscript || source === 'output_transcript'
+    : source === 'output_transcript';
+
+  return {
+    assistantTurnActive: true,
+    usesOutputTranscript,
+    subtitleText: appendTranscriptChunk(baseText, delta),
+  };
+}
+
+/**
+ * Map browser microphone/audio errors into calm, plain Vietnamese guidance.
+ *
+ * @param {unknown} err
+ * @returns {string}
+ */
+export function formatMicErrorMessage(err) {
+  const name = err && typeof err === 'object' ? err.name : '';
+  const message =
+    err && typeof err === 'object' && typeof err.message === 'string'
+      ? err.message
+      : String(err || '');
+
+  if (message.includes('getUserMedia')) {
+    return 'Chưa bật được micro vì trang web chưa mở ở địa chỉ an toàn (HTTPS hoặc localhost). Nhờ người thân mở lại đúng địa chỉ rồi thử lại.';
+  }
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return 'Máy chưa cho phép dùng micro. Bạn hoặc người thân hãy bấm nút "Cho phép" micro trên màn hình rồi chạm lại nút nói chuyện.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'Không thấy micro trên máy. Nhờ kiểm tra xem micro đã cắm hoặc bật chưa rồi thử lại.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Micro đang được ứng dụng khác sử dụng. Nhờ đóng các ứng dụng gọi điện hoặc ghi âm khác rồi thử lại.';
+  }
+  return 'Chưa mở được micro lúc này. Nhờ kiểm tra lại micro rồi bấm thử lại một lần nữa.';
+}
+
+export function initApp() {
+  const els = {
+    statusBanner: document.getElementById('status-banner'),
+    statusText: document.getElementById('status-text'),
+    noticeBanner: document.getElementById('notice-banner'),
+    noticeText: document.getElementById('notice-text'),
+    noticeDismiss: document.getElementById('notice-dismiss'),
+    subtitleText: document.getElementById('subtitle-text'),
+    callBtn: document.getElementById('call-btn'),
+    callBtnLabel: document.getElementById('call-btn-label'),
+    callBtnHint: document.getElementById('call-btn-hint'),
+    iconMic: document.querySelector('#call-btn .icon-mic'),
+    iconStop: document.querySelector('#call-btn .icon-stop'),
+  };
+
+  let appConfig = { ...FALLBACK_CONFIG };
+  let sessionState = 'idle'; // 'idle' | 'connecting' | 'active' | 'stopping'
+  let isPlaying = false;
+  let isSearching = false;
+  let ws = null;
+  let stopPromise = null;
+  let subtitleState = {
+    assistantTurnActive: false,
+    usesOutputTranscript: false,
+    subtitleText: '',
+  };
+
+  const audioEngine = new VoiceAudioEngine({
+    onPcmChunk(chunk) {
+      if (ws && ws.readyState === WebSocket.OPEN && sessionState === 'active') {
+        ws.send(chunk);
+      }
+    },
+    onInputLevel(rms) {
+      const scaled =
+        sessionState === 'active' && !isPlaying && !isSearching
+          ? Math.min(1, Math.max(0, rms * 6))
+          : 0;
+      els.callBtn.style.setProperty('--level', scaled.toFixed(3));
+    },
+    onPlaybackStateChange(playing) {
+      isPlaying = Boolean(playing);
+      syncUi();
+    },
+    onError(err) {
+      if (sessionState === 'active' || sessionState === 'connecting') {
+        showNotice(formatMicErrorMessage(err), 'error');
+      }
+    },
+  });
+
+  function showNotice(message, kind = 'info') {
+    els.noticeText.textContent = message;
+    els.noticeBanner.dataset.kind = kind;
+    els.noticeBanner.hidden = false;
+  }
+
+  function hideNotice() {
+    els.noticeBanner.hidden = true;
+    els.noticeText.textContent = '';
+  }
+
+  function syncUi() {
+    const status = deriveUiStatus({ sessionState, isPlaying, isSearching });
+    els.statusBanner.dataset.state = status.state;
+    els.statusText.textContent = status.statusText;
+
+    els.callBtn.dataset.state = status.state;
+    els.callBtnLabel.textContent = status.buttonLabel;
+    els.callBtnHint.textContent = status.buttonHint;
+    els.callBtn.disabled = sessionState === 'stopping';
+
+    if (els.iconMic) {
+      els.iconMic.hidden = status.showStopIcon;
+    }
+    if (els.iconStop) {
+      els.iconStop.hidden = !status.showStopIcon;
+    }
+
+    if (sessionState !== 'active' || isPlaying || isSearching) {
+      els.callBtn.style.setProperty('--level', '0');
+    }
+  }
+
+  function appendAssistantSubtitle(delta, source) {
+    const nextState = updateSubtitleState(subtitleState, delta, source);
+    if (nextState === subtitleState) {
+      return;
+    }
+    subtitleState = nextState;
+    els.subtitleText.textContent = subtitleState.subtitleText;
+    els.subtitleText.dataset.empty = 'false';
+    els.subtitleText.scrollTop = els.subtitleText.scrollHeight;
+  }
+
+  function endAssistantTurn() {
+    subtitleState = {
+      ...subtitleState,
+      assistantTurnActive: false,
+      usesOutputTranscript: false,
+    };
+  }
+
+  function applyConfig(config) {
+    const webSearchAvailable =
+      typeof config.webSearchAvailable === 'boolean' ? config.webSearchAvailable : false;
+    const defaultEnableWebSearch =
+      webSearchAvailable && typeof config.defaultEnableWebSearch === 'boolean'
+        ? config.defaultEnableWebSearch
+        : false;
+
+    appConfig = {
+      model: config.model || FALLBACK_CONFIG.model,
+      defaultVoice: config.defaultVoice || FALLBACK_CONFIG.defaultVoice,
+      defaultSystemInstruction:
+        typeof config.defaultSystemInstruction === 'string'
+          ? config.defaultSystemInstruction
+          : FALLBACK_CONFIG.defaultSystemInstruction,
+      webSearchAvailable,
+      defaultEnableWebSearch,
+      voices:
+        Array.isArray(config.voices) && config.voices.length > 0
+          ? config.voices
+          : FALLBACK_CONFIG.voices,
+    };
+  }
+
+  async function loadConfig() {
+    try {
+      const response = await fetch('/api/config', { cache: 'no-store' });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      applyConfig(data);
+    } catch {
+      applyConfig(FALLBACK_CONFIG);
+      showNotice(
+        'Không tải được cấu hình từ máy chủ, đang dùng cài đặt mặc định.',
+        'warning',
+      );
+    }
+  }
+
+  function handleServerMessage(msg) {
+    if (!msg || typeof msg.type !== 'string') {
+      return;
+    }
+
+    switch (msg.type) {
+      case 'ready':
+        sessionState = 'active';
+        isSearching = false;
+        syncUi();
+        break;
+      case 'tool_status':
+        if (msg.status === 'searching') {
+          isSearching = true;
+          syncUi();
+        } else if (msg.status === 'done') {
+          isSearching = false;
+          syncUi();
+        } else if (msg.status === 'error') {
+          isSearching = false;
+          syncUi();
+          showNotice(
+            'Lúc này chưa tra cứu thêm được thông tin, trợ lý vẫn sẽ trả lời bạn.',
+            'warning',
+          );
+        }
+        break;
+      case 'input_transcript':
+        break;
+      case 'output_transcript':
+        appendAssistantSubtitle(msg.text || '', 'output_transcript');
+        break;
+      case 'text_delta':
+        appendAssistantSubtitle(msg.text || '', 'text_delta');
+        break;
+      case 'interrupted':
+        isSearching = false;
+        audioEngine.interruptPlayback();
+        endAssistantTurn();
+        syncUi();
+        break;
+      case 'turn_complete':
+        isSearching = false;
+        endAssistantTurn();
+        syncUi();
+        break;
+      case 'go_away': {
+        const suffix = msg.timeLeft ? ` (còn ${msg.timeLeft})` : '';
+        showNotice(
+          `Cuộc trò chuyện sắp tự làm mới${suffix}. Nếu bị ngắt, bạn chỉ cần bấm nói lại.`,
+          'warning',
+        );
+        break;
+      }
+      case 'error':
+        showNotice(msg.message || 'Có trục trặc kết nối từ máy chủ.', 'error');
+        if (sessionState !== 'active') {
+          void stopSession({ sendStop: false });
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  async function startSession() {
+    if (sessionState !== 'idle') {
+      return;
+    }
+
+    hideNotice();
+    isSearching = false;
+    isPlaying = false;
+    sessionState = 'connecting';
+    syncUi();
+
+    try {
+      await audioEngine.ensurePlaybackReady();
+      await audioEngine.startCapture();
+    } catch (err) {
+      showNotice(formatMicErrorMessage(err), 'error');
+      await stopSession({ sendStop: false });
+      return;
+    }
+
+    if (sessionState !== 'connecting') {
+      await audioEngine.stop();
+      return;
+    }
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/ws`;
+    const socket = new WebSocket(wsUrl);
+    socket.binaryType = 'arraybuffer';
+    ws = socket;
+
+    socket.onopen = () => {
+      if (socket !== ws || sessionState !== 'connecting') {
+        return;
+      }
+      socket.send(
+        JSON.stringify({
+          type: 'start',
+          voice: appConfig.defaultVoice,
+          systemInstruction: appConfig.defaultSystemInstruction,
+          enableWebSearch: Boolean(appConfig.webSearchAvailable && appConfig.defaultEnableWebSearch),
+        }),
+      );
+    };
+
+    socket.onmessage = (event) => {
+      if (socket !== ws) {
+        return;
+      }
+      if (event.data instanceof ArrayBuffer) {
+        audioEngine.enqueuePcm24k(event.data);
+        return;
+      }
+      if (typeof event.data === 'string') {
+        try {
+          const parsed = JSON.parse(event.data);
+          handleServerMessage(parsed);
+        } catch {
+          // Ignore malformed JSON frames
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      if (socket !== ws || sessionState === 'stopping' || sessionState === 'idle') {
+        return;
+      }
+      showNotice('Mất kết nối tới máy chủ. Bạn vui lòng bấm thử lại.', 'error');
+    };
+
+    socket.onclose = () => {
+      if (socket !== ws) {
+        return;
+      }
+      void stopSession({ sendStop: false });
+    };
+  }
+
+  async function stopSession({ sendStop = true } = {}) {
+    if (stopPromise) {
+      return stopPromise;
+    }
+    if (sessionState === 'idle' && !ws) {
+      syncUi();
+      return;
+    }
+
+    stopPromise = (async () => {
+      sessionState = 'stopping';
+      syncUi();
+
+      const socket = ws;
+      ws = null;
+
+      if (socket) {
+        if (sendStop && socket.readyState === WebSocket.OPEN) {
+          try {
+            socket.send(JSON.stringify({ type: 'stop' }));
+          } catch {
+            // Ignore send errors while closing
+          }
+        }
+        if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+          try {
+            socket.close();
+          } catch {
+            // Ignore close errors
+          }
+        }
+      }
+
+      await audioEngine.stop();
+      endAssistantTurn();
+      isSearching = false;
+      isPlaying = false;
+      sessionState = 'idle';
+      syncUi();
+    })();
+
+    try {
+      await stopPromise;
+    } finally {
+      stopPromise = null;
+    }
+  }
+
+  els.noticeDismiss.addEventListener('click', hideNotice);
+
+  els.callBtn.addEventListener('click', () => {
+    if (sessionState === 'idle') {
+      void startSession();
+    } else if (sessionState === 'connecting' || sessionState === 'active') {
+      void stopSession({ sendStop: true });
+    }
+  });
+
+  window.addEventListener('beforeunload', () => {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: 'stop' }));
+        ws.close();
+      } catch {
+        // Ignore errors on unload
+      }
+    }
+    void audioEngine.stop();
+  });
+
+  syncUi();
+  void loadConfig();
+}
+
+if (typeof document !== 'undefined') {
+  initApp();
+}
