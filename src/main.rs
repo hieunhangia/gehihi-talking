@@ -39,8 +39,31 @@ async fn main() -> Result<()> {
 }
 
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!("Failed to install Ctrl+C handler: {err}");
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                tracing::error!("Failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => {
+            if let Err(err) = result {
+                tracing::error!("Failed to install Ctrl+C handler: {err}");
+            }
+            tracing::info!("Ctrl+C received, stopping server");
+        }
+        _ = terminate => {
+            tracing::info!("SIGTERM received, stopping server");
+        }
     }
-    tracing::info!("Shutdown signal received, stopping server");
 }
