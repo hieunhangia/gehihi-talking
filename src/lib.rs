@@ -53,9 +53,7 @@ struct HealthResponse {
 struct ConfigResponse {
     model: String,
     default_voice: String,
-    default_system_instruction: String,
     web_search_available: bool,
-    default_enable_web_search: bool,
     voices: &'static [&'static str],
 }
 
@@ -89,9 +87,7 @@ async fn config_handler(State(state): State<Arc<AppState>>) -> Json<ConfigRespon
     Json(ConfigResponse {
         model: state.config.gemini_model.clone(),
         default_voice: state.config.gemini_voice.clone(),
-        default_system_instruction: state.config.system_instruction.clone(),
         web_search_available: state.config.web_search_available(),
-        default_enable_web_search: state.config.default_web_search_enabled(),
         voices: AVAILABLE_VOICES,
     })
 }
@@ -111,10 +107,8 @@ mod tests {
             gemini_voice: "Aoede".to_string(),
             gemini_ws_url: "wss://example.com/ws".to_string(),
             server_addr: "127.0.0.1:0".parse().unwrap(),
-            system_instruction: "Be helpful.".to_string(),
             tavily_api_key: tavily_key.map(ToOwned::to_owned),
             tavily_api_url: "https://tavily.example.com/search".to_string(),
-            enable_web_search: true,
         }
     }
 
@@ -264,9 +258,9 @@ mod tests {
 
         assert_eq!(json["model"], "gemini-4-live");
         assert_eq!(json["defaultVoice"], "Aoede");
-        assert_eq!(json["defaultSystemInstruction"], "Be helpful.");
         assert_eq!(json["webSearchAvailable"], true);
-        assert_eq!(json["defaultEnableWebSearch"], true);
+        assert!(json.get("defaultEnableWebSearch").is_none());
+        assert!(json.get("defaultSystemInstruction").is_none());
         assert!(json.get("defaultEnableGoogleSearch").is_none());
         assert_eq!(
             json["voices"],
@@ -275,7 +269,7 @@ mod tests {
             ])
         );
 
-        // When Tavily API key is absent, both availability and default should be false.
+        // Search availability follows whether a Tavily key is configured.
         let unavailable_state = Arc::new(AppState::new(test_config(secret_key, None)).unwrap());
         let unavailable_resp = send_http_get(build_router(unavailable_state), "/api/config").await;
         let unavailable_body = unavailable_resp
@@ -284,7 +278,6 @@ mod tests {
             .expect("HTTP response should have a body");
         let unavailable_json: Value = serde_json::from_str(unavailable_body).expect("valid JSON");
         assert_eq!(unavailable_json["webSearchAvailable"], false);
-        assert_eq!(unavailable_json["defaultEnableWebSearch"], false);
     }
 
     #[tokio::test]

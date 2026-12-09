@@ -38,10 +38,6 @@ const MAX_CLIENT_WS_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 pub enum ClientControlMessage {
     Start {
         voice: Option<String>,
-        #[serde(rename = "systemInstruction")]
-        system_instruction: Option<String>,
-        #[serde(rename = "enableWebSearch")]
-        enable_web_search: Option<bool>,
     },
     Text {
         text: String,
@@ -91,11 +87,7 @@ pub enum ServerEventMessage {
 }
 
 enum StartWaitOutcome {
-    Start {
-        voice: Option<String>,
-        system_instruction: Option<String>,
-        enable_web_search: Option<bool>,
-    },
+    Start { voice: Option<String> },
     ClientClosed,
     ProtocolError(String),
 }
@@ -122,27 +114,23 @@ pub async fn ws_handler(
         .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
-/// Augment the base system instruction with current local date/time and, when enabled,
-/// guidance to call `web_search` for current or uncertain facts.
+const BASE_SYSTEM_INSTRUCTION: &str = "
+Bạn là trợ lý giọng nói lịch sự, thân thiện. Khi nói tiếng Việt, hãy xưng \"tôi\" và gọi người dùng là \"bạn\" (nếu người dùng nói ngôn ngữ khác, hãy trả lời tự nhiên bằng ngôn ngữ đó). Trả lời ngắn gọn, rõ ràng và dễ nghe trong hội thoại: dùng câu ngắn, từ ngữ đời thường, tránh thuật ngữ chuyên môn, ký hiệu markdown, danh sách gạch đầu dòng hay đường link.
+";
+
+/// Build the effective system instruction with current local date/time, camera
+/// guidance, and, when enabled, guidance to call `web_search` for current or uncertain facts.
 pub fn build_effective_system_instruction(
-    base: &str,
     web_search_enabled: bool,
     now: DateTime<Local>,
 ) -> String {
-    let trimmed_base = base.trim();
     let timestamp = now.format("%A, %Y-%m-%d %H:%M %:z");
-    let mut sections = Vec::new();
-
-    if !trimmed_base.is_empty() {
-        sections.push(trimmed_base.to_string());
-    }
-
-    sections.push(format!("Current local date and time: {timestamp}."));
-
-    sections.push(
+    let mut sections = vec![
+        BASE_SYSTEM_INSTRUCTION.to_string(),
+        format!("Current local date and time: {timestamp}."),
         "When the user shares live camera frames, combine what is visible in the frames with their spoken request to answer naturally and concisely. If the most recent video frame shows a dark screen labeled \"CAMERA OFF\", the user has turned off their camera and you can no longer see them or their surroundings—do NOT describe earlier frames as if you currently see them; if asked what you see right now, clearly state that the camera is currently off and invite them to turn it back on, and resume describing live visuals once normal camera frames arrive again. If they ask you to look at something while no camera frames have been received, politely ask them to turn on the camera."
             .to_string(),
-    );
+    ];
 
     if web_search_enabled {
         sections.push(format!(
@@ -154,44 +142,28 @@ pub fn build_effective_system_instruction(
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
-    let (voice, system_instruction, requested_web_search) =
-        match tokio::time::timeout(START_TIMEOUT, wait_for_start(&mut socket)).await {
-            Ok(StartWaitOutcome::Start {
-                voice,
-                system_instruction,
-                enable_web_search,
-            }) => (voice, system_instruction, enable_web_search),
-            Ok(StartWaitOutcome::ClientClosed) => return,
-            Ok(StartWaitOutcome::ProtocolError(message)) => {
-                let _ = send_error_and_close(&mut socket, &message).await;
-                return;
-            }
-            Err(_) => {
-                let _ = send_error_and_close(
-                    &mut socket,
-                    "Timed out waiting for 'start' control message",
-                )
-                .await;
-                return;
-            }
-        };
+    let voice = match tokio::time::timeout(START_TIMEOUT, wait_for_start(&mut socket)).await {
+        Ok(StartWaitOutcome::Start { voice }) => voice,
+        Ok(StartWaitOutcome::ClientClosed) => return,
+        Ok(StartWaitOutcome::ProtocolError(message)) => {
+            let _ = send_error_and_close(&mut socket, &message).await;
+            return;
+        }
+        Err(_) => {
+            let _ =
+                send_error_and_close(&mut socket, "Timed out waiting for 'start' control message")
+                    .await;
+            return;
+        }
+    };
 
     let mut session_cfg = GeminiSessionConfig::from(&state.config);
     if let Some(v) = voice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         session_cfg.voice = v.to_string();
     }
 
-    let base_instruction = system_instruction
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&session_cfg.system_instruction);
-
-    let web_search_enabled =
-        requested_web_search.unwrap_or(state.config.enable_web_search) && state.tavily.is_some();
-    session_cfg.enable_web_search = web_search_enabled;
     session_cfg.system_instruction =
-        build_effective_system_instruction(base_instruction, web_search_enabled, Local::now());
+        build_effective_system_instruction(session_cfg.enable_web_search, Local::now());
 
     let (mut gemini_tx, gemini_rx) = match client::connect_session(&session_cfg).await {
         Ok(session) => session,
@@ -206,7 +178,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     let ready_msg = ServerEventMessage::Ready {
         model: session_cfg.model.clone(),
         voice: session_cfg.voice.clone(),
-        web_search_enabled,
+        web_search_enabled: session_cfg.enable_web_search,
     };
     if send_server_event(&mut socket, &ready_msg).await.is_err() {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
@@ -267,16 +239,8 @@ async fn wait_for_start(socket: &mut WebSocket) -> StartWaitOutcome {
             }
             Some(Ok(Message::Text(text))) => {
                 match serde_json::from_str::<ClientControlMessage>(&text) {
-                    Ok(ClientControlMessage::Start {
-                        voice,
-                        system_instruction,
-                        enable_web_search,
-                    }) => {
-                        return StartWaitOutcome::Start {
-                            voice,
-                            system_instruction,
-                            enable_web_search,
-                        };
+                    Ok(ClientControlMessage::Start { voice }) => {
+                        return StartWaitOutcome::Start { voice };
                     }
                     Ok(_) => {
                         return StartWaitOutcome::ProtocolError(
@@ -795,10 +759,8 @@ mod tests {
             gemini_voice: "Aoede".to_string(),
             gemini_ws_url: ws_url,
             server_addr: "127.0.0.1:0".parse().unwrap(),
-            system_instruction: "Default instruction.".to_string(),
             tavily_api_key: tavily_api_key.map(ToOwned::to_owned),
             tavily_api_url,
-            enable_web_search: true,
         }
     }
 
@@ -821,15 +783,15 @@ mod tests {
     fn build_effective_system_instruction_injects_time_and_conditional_search_guidance() {
         let fixed_now = Local.with_ymd_and_hms(2026, 12, 9, 14, 30, 0).unwrap();
 
-        let with_search = build_effective_system_instruction("Be concise.", true, fixed_now);
-        assert!(with_search.contains("Be concise."));
+        let with_search = build_effective_system_instruction(true, fixed_now);
+        assert!(with_search.starts_with(BASE_SYSTEM_INSTRUCTION));
         assert!(with_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30"));
         assert!(with_search.contains("CAMERA OFF"));
         assert!(with_search.contains("web_search"));
         assert!(with_search.contains("MUST call"));
 
-        let without_search = build_effective_system_instruction("Be concise.", false, fixed_now);
-        assert!(without_search.contains("Be concise."));
+        let without_search = build_effective_system_instruction(false, fixed_now);
+        assert!(without_search.starts_with(BASE_SYSTEM_INSTRUCTION));
         assert!(
             without_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30")
         );
@@ -853,7 +815,7 @@ mod tests {
             .await
             .expect("gemini ws handshake");
 
-            // 1. Verify setup message has custom voice "Kore", injected date/time, and no tools.
+            // 1. Verify setup message has custom voice "Kore", injected date/time, and search tool.
             let setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
             let setup_json: Value = match setup_frame {
                 TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup json"),
@@ -867,11 +829,11 @@ mod tests {
             let sys_text = setup_json["setup"]["systemInstruction"]["parts"][0]["text"]
                 .as_str()
                 .expect("systemInstruction text");
-            assert!(sys_text.starts_with("Be brief"));
+            assert!(sys_text.starts_with(BASE_SYSTEM_INSTRUCTION));
             assert!(sys_text.contains("Current local date and time:"));
             assert!(
-                setup_json["setup"].get("tools").is_none(),
-                "tools must be omitted when enableWebSearch is overridden to false"
+                setup_json["setup"].get("tools").is_some(),
+                "search tool must be enabled when Tavily is configured"
             );
             assert_eq!(
                 setup_json["setup"]["contextWindowCompression"]["slidingWindow"],
@@ -969,7 +931,7 @@ mod tests {
             .await
             .expect("connect to /ws");
 
-        // Send start control message overriding enableWebSearch to false.
+        // The client can choose a voice, but the server owns the system prompt and search setting.
         client_ws
             .send(TungsteniteMessage::Text(
                 r#"{"type":"start","voice":"Kore","systemInstruction":"Be brief","enableWebSearch":false}"#
@@ -994,7 +956,7 @@ mod tests {
             ServerEventMessage::Ready {
                 model: "gemini-4-live".to_string(),
                 voice: "Kore".to_string(),
-                web_search_enabled: false,
+                web_search_enabled: true,
             }
         );
 
@@ -1296,23 +1258,22 @@ mod tests {
             }
         });
 
-        let mut cfg = test_app_config(
+        let cfg = test_app_config(
             format!("ws://{mock_addr}"),
             "secret-api-key",
             Some("tvly-e2e-key"),
             format!("http://{tavily_addr}/search"),
         );
-        cfg.enable_web_search = false;
         let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
 
         let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
             .await
             .expect("connect to /ws");
 
-        // Client overrides enableWebSearch to true.
+        // Search is enabled whenever Tavily is configured.
         client_ws
             .send(TungsteniteMessage::Text(
-                r#"{"type":"start","enableWebSearch":true}"#.to_string().into(),
+                r#"{"type":"start"}"#.to_string().into(),
             ))
             .await
             .expect("send start");

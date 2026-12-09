@@ -21,7 +21,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
     state: 'idle',
     statusText: 'Sẵn sàng nói chuyện',
     buttonLabel: 'Bấm để nói',
-    buttonHint: 'Chạm 1 lần để bắt đầu',
     showStopIcon: false,
   });
 
@@ -29,7 +28,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
     state: 'connecting',
     statusText: 'Đang kết nối...',
     buttonLabel: 'Hủy kết nối',
-    buttonHint: 'Vui lòng chờ một chút',
     showStopIcon: true,
   });
 
@@ -37,7 +35,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
     state: 'stopping',
     statusText: 'Đang tắt...',
     buttonLabel: 'Đang tắt...',
-    buttonHint: 'Vui lòng chờ...',
     showStopIcon: true,
   });
 
@@ -45,7 +42,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
     state: 'listening',
     statusText: 'Đang nghe bạn nói...',
     buttonLabel: 'Bấm để dừng',
-    buttonHint: 'Nói tự nhiên, chạm để dừng',
     showStopIcon: true,
   };
 
@@ -60,7 +56,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
       state: 'searching',
       statusText: 'Đang tra cứu thông tin...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Chạm 1 lần để kết thúc',
       showStopIcon: true,
     },
   );
@@ -69,7 +64,6 @@ test('deriveUiStatus handles idle, connecting, stopping, and active states inclu
     state: 'speaking',
     statusText: 'Trợ lý đang trả lời...',
     buttonLabel: 'Bấm để dừng',
-    buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
     showStopIcon: true,
   };
 
@@ -169,7 +163,6 @@ test('deriveUiStatus adapts listening copy when isCameraActive is true without c
       state: 'listening',
       statusText: 'Đang nghe và xem qua camera...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Nói tự nhiên, chạm để dừng',
       showStopIcon: true,
     },
   );
@@ -186,7 +179,6 @@ test('deriveUiStatus adapts listening copy when isCameraActive is true without c
       state: 'listening',
       statusText: 'Đang nghe và xem qua camera...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Nói tự nhiên, chạm để dừng',
       showStopIcon: true,
     },
   );
@@ -202,7 +194,6 @@ test('deriveUiStatus adapts listening copy when isCameraActive is true without c
       state: 'speaking',
       statusText: 'Trợ lý đang trả lời...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
       showStopIcon: true,
     },
   );
@@ -218,7 +209,6 @@ test('deriveUiStatus adapts listening copy when isCameraActive is true without c
       state: 'searching',
       statusText: 'Đang tra cứu thông tin...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Chạm 1 lần để kết thúc',
       showStopIcon: true,
     },
   );
@@ -232,7 +222,6 @@ test('deriveUiStatus adapts listening copy when isCameraActive is true without c
       state: 'idle',
       statusText: 'Sẵn sàng nói chuyện',
       buttonLabel: 'Bấm để nói',
-      buttonHint: 'Chạm 1 lần để bắt đầu',
       showStopIcon: false,
     },
   );
@@ -386,7 +375,6 @@ test('deriveCameraUiState derives backdrop visibility, streaming badge, switch b
   assert.deepEqual(deriveCameraUiState(), {
     showCameraBackdrop: false,
     isStreaming: false,
-    badgeText: 'Xem trước camera',
     showSwitchButton: false,
     isMirrored: false,
   });
@@ -399,7 +387,6 @@ test('deriveCameraUiState derives backdrop visibility, streaming badge, switch b
     {
       showCameraBackdrop: false,
       isStreaming: false,
-      badgeText: 'Xem trước camera',
       showSwitchButton: false,
       isMirrored: false,
     },
@@ -415,7 +402,6 @@ test('deriveCameraUiState derives backdrop visibility, streaming badge, switch b
     {
       showCameraBackdrop: true,
       isStreaming: false,
-      badgeText: 'Xem trước camera',
       showSwitchButton: true,
       isMirrored: false,
     },
@@ -431,7 +417,6 @@ test('deriveCameraUiState derives backdrop visibility, streaming badge, switch b
     {
       showCameraBackdrop: true,
       isStreaming: true,
-      badgeText: 'Đang chia sẻ camera',
       showSwitchButton: false,
       isMirrored: true,
     },
@@ -448,7 +433,6 @@ test('deriveCameraUiState derives backdrop visibility, streaming badge, switch b
     {
       showCameraBackdrop: true,
       isStreaming: false,
-      badgeText: 'Xem trước camera',
       showSwitchButton: true,
       isMirrored: true,
     },

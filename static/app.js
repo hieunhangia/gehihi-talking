@@ -11,10 +11,7 @@ export const MOBILE_LANDSCAPE_MAX_HEIGHT = 540;
 const FALLBACK_CONFIG = {
   model: 'gemini-4-live',
   defaultVoice: 'Aoede',
-  defaultSystemInstruction:
-    'Bạn là trợ lý giọng nói lịch sự, thân thiện. Khi nói tiếng Việt, hãy xưng "tôi" và gọi người dùng là "bạn". Trả lời ngắn gọn, rõ ràng bằng câu ngắn và từ ngữ đời thường, tránh thuật ngữ chuyên môn, ký hiệu markdown, gạch đầu dòng hay đường link.',
   webSearchAvailable: false,
-  defaultEnableWebSearch: false,
   voices: ['Aoede', 'Charon', 'Fenrir', 'Kore', 'Puck', 'Leda', 'Orus', 'Zephyr'],
 };
 
@@ -87,7 +84,7 @@ export function shouldSendCameraOffFrame({
  * Derive status banner and primary call button copy/state from session flags.
  *
  * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean, isBargeInActive?: boolean, isCameraActive?: boolean }} flags
- * @returns {{ state: string, statusText: string, buttonLabel: string, buttonHint: string, showStopIcon: boolean }}
+ * @returns {{ state: string, statusText: string, buttonLabel: string, showStopIcon: boolean }}
  */
 export function deriveUiStatus({
   sessionState,
@@ -101,7 +98,6 @@ export function deriveUiStatus({
       state: 'connecting',
       statusText: 'Đang kết nối...',
       buttonLabel: 'Hủy kết nối',
-      buttonHint: 'Vui lòng chờ một chút',
       showStopIcon: true,
     };
   }
@@ -110,7 +106,6 @@ export function deriveUiStatus({
       state: 'stopping',
       statusText: 'Đang tắt...',
       buttonLabel: 'Đang tắt...',
-      buttonHint: 'Vui lòng chờ...',
       showStopIcon: true,
     };
   }
@@ -120,7 +115,6 @@ export function deriveUiStatus({
         state: 'searching',
         statusText: 'Đang tra cứu thông tin...',
         buttonLabel: 'Bấm để dừng',
-        buttonHint: 'Chạm 1 lần để kết thúc',
         showStopIcon: true,
       };
     }
@@ -129,7 +123,6 @@ export function deriveUiStatus({
         state: 'speaking',
         statusText: 'Trợ lý đang trả lời...',
         buttonLabel: 'Bấm để dừng',
-        buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
         showStopIcon: true,
       };
     }
@@ -137,7 +130,6 @@ export function deriveUiStatus({
       state: 'listening',
       statusText: isCameraActive ? 'Đang nghe và xem qua camera...' : 'Đang nghe bạn nói...',
       buttonLabel: 'Bấm để dừng',
-      buttonHint: 'Nói tự nhiên, chạm để dừng',
       showStopIcon: true,
     };
   }
@@ -145,7 +137,6 @@ export function deriveUiStatus({
     state: 'idle',
     statusText: 'Sẵn sàng nói chuyện',
     buttonLabel: 'Bấm để nói',
-    buttonHint: 'Chạm 1 lần để bắt đầu',
     showStopIcon: false,
   };
 }
@@ -222,7 +213,7 @@ export function formatAudioLevel(rms) {
  * Derive camera backdrop and overlay control visibility/state from runtime flags.
  *
  * @param {{ isCameraActive?: boolean, isSwitchingCamera?: boolean, sessionState?: string, canSwitchCamera?: boolean, cameraFacingMode?: string }} [flags]
- * @returns {{ showCameraBackdrop: boolean, isStreaming: boolean, badgeText: string, showSwitchButton: boolean, isMirrored: boolean }}
+ * @returns {{ showCameraBackdrop: boolean, isStreaming: boolean, showSwitchButton: boolean, isMirrored: boolean }}
  */
 export function deriveCameraUiState({
   isCameraActive = false,
@@ -236,7 +227,6 @@ export function deriveCameraUiState({
   return {
     showCameraBackdrop,
     isStreaming,
-    badgeText: isStreaming ? 'Đang chia sẻ camera' : 'Xem trước camera',
     showSwitchButton: Boolean(canSwitchCamera) && showCameraBackdrop,
     isMirrored: cameraFacingMode === 'user',
   };
@@ -306,18 +296,14 @@ export function initApp() {
     subtitleText: document.getElementById('subtitle-text'),
     callBtn: document.getElementById('call-btn'),
     callBtnLabel: document.getElementById('call-btn-label'),
-    callBtnHint: document.getElementById('call-btn-hint'),
     iconMic: document.querySelector('#call-btn .icon-mic'),
     iconStop: document.querySelector('#call-btn .icon-stop'),
     cameraPanel: document.getElementById('camera-panel'),
     cameraPreview: document.getElementById('camera-preview'),
     cameraControls: document.getElementById('camera-controls'),
-    cameraBadge: document.getElementById('camera-badge'),
-    cameraBadgeText: document.getElementById('camera-badge-text'),
     cameraSwitchBtn: document.getElementById('camera-switch-btn'),
     cameraBtn: document.getElementById('camera-btn'),
     cameraBtnLabel: document.getElementById('camera-btn-label'),
-    cameraBtnHint: document.getElementById('camera-btn-hint'),
     iconCameraOn: document.querySelector('#camera-btn .icon-camera-on'),
     iconCameraOff: document.querySelector('#camera-btn .icon-camera-off'),
   };
@@ -580,7 +566,6 @@ export function initApp() {
 
     setDataset(els.callBtn, 'state', status.state);
     setText(els.callBtnLabel, status.buttonLabel);
-    setText(els.callBtnHint, status.buttonHint);
     setDisabled(els.callBtn, sessionState === 'stopping');
 
     setHidden(els.iconMic, status.showStopIcon);
@@ -602,9 +587,6 @@ export function initApp() {
     setHidden(els.cameraControls, !cameraUi.showCameraBackdrop);
     setDataset(els.cameraPreview, 'mirrored', cameraUi.isMirrored ? 'true' : 'false');
 
-    setDataset(els.cameraBadge, 'streaming', cameraUi.isStreaming ? 'true' : 'false');
-    setText(els.cameraBadgeText, cameraUi.badgeText);
-
     setHidden(els.cameraSwitchBtn, !cameraUi.showSwitchButton);
     setDisabled(els.cameraSwitchBtn, isCameraBusy || sessionState === 'stopping');
 
@@ -623,7 +605,6 @@ export function initApp() {
           ? 'Tắt camera'
           : 'Bật camera',
     );
-    setText(els.cameraBtnHint, isCameraActive ? 'Đang bật' : 'Cho trợ lý nhìn thấy');
   }
 
   function appendAssistantSubtitle(delta, source) {
@@ -646,20 +627,10 @@ export function initApp() {
   function applyConfig(config) {
     const webSearchAvailable =
       typeof config.webSearchAvailable === 'boolean' ? config.webSearchAvailable : false;
-    const defaultEnableWebSearch =
-      webSearchAvailable && typeof config.defaultEnableWebSearch === 'boolean'
-        ? config.defaultEnableWebSearch
-        : false;
-
     appConfig = {
       model: config.model || FALLBACK_CONFIG.model,
       defaultVoice: config.defaultVoice || FALLBACK_CONFIG.defaultVoice,
-      defaultSystemInstruction:
-        typeof config.defaultSystemInstruction === 'string'
-          ? config.defaultSystemInstruction
-          : FALLBACK_CONFIG.defaultSystemInstruction,
       webSearchAvailable,
-      defaultEnableWebSearch,
       voices:
         Array.isArray(config.voices) && config.voices.length > 0
           ? config.voices
@@ -796,8 +767,6 @@ export function initApp() {
         JSON.stringify({
           type: 'start',
           voice: appConfig.defaultVoice,
-          systemInstruction: appConfig.defaultSystemInstruction,
-          enableWebSearch: Boolean(appConfig.webSearchAvailable && appConfig.defaultEnableWebSearch),
         }),
       );
     };

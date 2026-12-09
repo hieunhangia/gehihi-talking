@@ -56,8 +56,8 @@ impl From<&AppConfig> for GeminiSessionConfig {
             api_key: cfg.gemini_api_key.clone(),
             model: cfg.gemini_model.clone(),
             voice: cfg.gemini_voice.clone(),
-            system_instruction: cfg.system_instruction.clone(),
-            enable_web_search: cfg.default_web_search_enabled(),
+            system_instruction: String::new(),
+            enable_web_search: cfg.web_search_available(),
         }
     }
 }
@@ -332,27 +332,22 @@ mod tests {
             gemini_voice: "Aoede".to_string(),
             gemini_ws_url: "wss://example.com/ws".to_string(),
             server_addr: "127.0.0.1:3000".parse().unwrap(),
-            system_instruction: "Hello".to_string(),
             tavily_api_key: Some("tvly-key".to_string()),
             tavily_api_url: "https://api.tavily.com/search".to_string(),
-            enable_web_search: false,
         };
 
         let session_cfg = GeminiSessionConfig::from(&app_cfg);
         assert_eq!(session_cfg.ws_url, "wss://example.com/ws");
         assert_eq!(session_cfg.api_key, "secret-key-abc");
-        assert!(!session_cfg.enable_web_search);
+        assert!(session_cfg.enable_web_search);
 
         let debug_str = format!("{session_cfg:?}");
         assert!(debug_str.contains("[REDACTED]"));
         assert!(!debug_str.contains("secret-key-abc"));
 
-        let mut enabled_cfg = app_cfg.clone();
-        enabled_cfg.enable_web_search = true;
-        assert!(GeminiSessionConfig::from(&enabled_cfg).enable_web_search);
-
-        enabled_cfg.tavily_api_key = None;
-        assert!(!GeminiSessionConfig::from(&enabled_cfg).enable_web_search);
+        let mut disabled_cfg = app_cfg.clone();
+        disabled_cfg.tavily_api_key = None;
+        assert!(!GeminiSessionConfig::from(&disabled_cfg).enable_web_search);
     }
 
     #[tokio::test]
