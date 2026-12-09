@@ -243,104 +243,6 @@ export function deriveCameraUiState({
 }
 
 /**
- * Map viewport pointer coordinates onto normalized `[0, 1]` video coordinates
- * matching `object-fit: contain; object-position: center;` (and optional X-mirroring).
- * Returns `null` when dimensions are invalid or the tap falls outside the rendered video rect.
- *
- * @param {{
- *   clientX: number,
- *   clientY: number,
- *   containerRect: { left: number, top: number, width: number, height: number } | null | undefined,
- *   videoWidth: number,
- *   videoHeight: number,
- *   isMirrored?: boolean
- * }} params
- * @returns {{ x: number, y: number } | null}
- */
-export function mapViewportPointToNormalizedVideoPoint({
-  clientX,
-  clientY,
-  containerRect,
-  videoWidth,
-  videoHeight,
-  isMirrored = false,
-}) {
-  if (
-    !containerRect ||
-    !Number.isFinite(containerRect.width) ||
-    !Number.isFinite(containerRect.height) ||
-    containerRect.width <= 0 ||
-    containerRect.height <= 0 ||
-    !Number.isFinite(containerRect.left) ||
-    !Number.isFinite(containerRect.top) ||
-    !Number.isFinite(videoWidth) ||
-    videoWidth <= 0 ||
-    !Number.isFinite(videoHeight) ||
-    videoHeight <= 0 ||
-    !Number.isFinite(clientX) ||
-    !Number.isFinite(clientY)
-  ) {
-    return null;
-  }
-
-  const containerAspect = containerRect.width / containerRect.height;
-  const videoAspect = videoWidth / videoHeight;
-
-  let renderedWidth;
-  let renderedHeight;
-  let offsetX;
-  let offsetY;
-
-  if (videoAspect > containerAspect) {
-    renderedWidth = containerRect.width;
-    renderedHeight = containerRect.width / videoAspect;
-    offsetX = containerRect.left;
-    offsetY = containerRect.top + (containerRect.height - renderedHeight) / 2;
-  } else {
-    renderedHeight = containerRect.height;
-    renderedWidth = containerRect.height * videoAspect;
-    offsetX = containerRect.left + (containerRect.width - renderedWidth) / 2;
-    offsetY = containerRect.top;
-  }
-
-  if (
-    clientX < offsetX ||
-    clientX > offsetX + renderedWidth ||
-    clientY < offsetY ||
-    clientY > offsetY + renderedHeight
-  ) {
-    return null;
-  }
-
-  const rawX = (clientX - offsetX) / renderedWidth;
-  const rawY = (clientY - offsetY) / renderedHeight;
-  const mappedX = isMirrored ? 1 - rawX : rawX;
-
-  return {
-    x: Number(Math.min(1, Math.max(0, mappedX)).toFixed(4)),
-    y: Number(Math.min(1, Math.max(0, rawY)).toFixed(4)),
-  };
-}
-
-/**
- * Determine whether a tap target belongs to interactive UI chrome or subtitle overlays
- * that should not trigger camera tap-to-focus.
- *
- * @param {EventTarget | null | undefined} target
- * @returns {boolean}
- */
-export function isTapFocusBlockedTarget(target) {
-  if (!target || typeof target.closest !== 'function') {
-    return true;
-  }
-  return Boolean(
-    target.closest(
-      'button, a, input, select, textarea, [role="button"], .status-banner, .notice-banner, .camera-badge, .camera-switch-btn, .subtitle-card, .action-stage, .orientation-guard',
-    ),
-  );
-}
-
-/**
  * Determine whether the current viewport matches a mobile phone held in landscape orientation.
  * Desktop monitors, laptops (including touch laptops with a fine primary pointer), and tablets
  * with taller viewports return false.
@@ -409,7 +311,6 @@ export function initApp() {
     iconStop: document.querySelector('#call-btn .icon-stop'),
     cameraPanel: document.getElementById('camera-panel'),
     cameraPreview: document.getElementById('camera-preview'),
-    cameraFocusRing: document.getElementById('camera-focus-ring'),
     cameraControls: document.getElementById('camera-controls'),
     cameraBadge: document.getElementById('camera-badge'),
     cameraBadgeText: document.getElementById('camera-badge-text'),
@@ -429,13 +330,8 @@ export function initApp() {
   let isCameraActive = false;
   let cameraFacingMode = 'environment';
   let canSwitchCamera = false;
-  let canFocusCamera = false;
-  let focusRingTimerId = null;
-  let focusReqSeq = 0;
-  let activePointerTap = null;
   let isCameraBusy = false;
   let isSwitchingCamera = false;
-  let isOrientationBlocked = false;
   let ws = null;
   let stopPromise = null;
   let cachedCameraOffPayload = null;
@@ -479,35 +375,6 @@ export function initApp() {
     if (el && el.getAttribute(name) !== value) {
       el.setAttribute(name, value);
     }
-  }
-
-  function hideFocusRing() {
-    if (focusRingTimerId !== null) {
-      clearTimeout(focusRingTimerId);
-      focusRingTimerId = null;
-    }
-    if (els.cameraFocusRing) {
-      els.cameraFocusRing.dataset.animating = 'false';
-      setHidden(els.cameraFocusRing, true);
-    }
-  }
-
-  function showFocusRing(clientX, clientY) {
-    if (!els.cameraFocusRing || !els.cameraPanel) {
-      return;
-    }
-    if (focusRingTimerId !== null) {
-      clearTimeout(focusRingTimerId);
-      focusRingTimerId = null;
-    }
-    const panelRect = els.cameraPanel.getBoundingClientRect();
-    els.cameraFocusRing.style.setProperty('--focus-x', `${Math.round(clientX - panelRect.left)}px`);
-    els.cameraFocusRing.style.setProperty('--focus-y', `${Math.round(clientY - panelRect.top)}px`);
-    els.cameraFocusRing.dataset.animating = 'false';
-    setHidden(els.cameraFocusRing, false);
-    void els.cameraFocusRing.offsetWidth;
-    els.cameraFocusRing.dataset.animating = 'true';
-    focusRingTimerId = setTimeout(hideFocusRing, 900);
   }
 
   function flushLevelUpdate() {
@@ -618,16 +485,11 @@ export function initApp() {
         ws.send(JSON.stringify({ type: 'video_frame', mimeType, data }));
       }
     },
-    onStateChange({ active, facingMode, canSwitchCamera: canSwitch, canFocus }) {
+    onStateChange({ active, facingMode, canSwitchCamera: canSwitch }) {
       const wasCameraActive = isCameraActive;
       isCameraActive = Boolean(active);
       cameraFacingMode = facingMode === 'user' ? 'user' : 'environment';
       canSwitchCamera = Boolean(canSwitch);
-      canFocusCamera = Boolean(canFocus);
-      if (!isCameraActive || !canFocusCamera) {
-        focusReqSeq += 1;
-        hideFocusRing();
-      }
       if (
         shouldSendCameraOffFrame({
           wasCameraActive,
@@ -697,17 +559,11 @@ export function initApp() {
 
   function syncOrientationGuard() {
     const blocked = readOrientationBlocked();
-    isOrientationBlocked = blocked;
     setDataset(els.orientationGuard, 'blocked', blocked ? 'true' : 'false');
     setAttr(els.orientationGuard, 'aria-hidden', blocked ? 'false' : 'true');
     setDataset(els.appShell, 'orientationBlocked', blocked ? 'true' : 'false');
     if (els.appShell && 'inert' in els.appShell) {
       els.appShell.inert = blocked;
-    }
-    if (blocked) {
-      activePointerTap = null;
-      focusReqSeq += 1;
-      hideFocusRing();
     }
   }
 
@@ -1012,8 +868,6 @@ export function initApp() {
         }
       }
 
-      focusReqSeq += 1;
-      hideFocusRing();
       cameraEngine.stop();
       await audioEngine.stop();
       cancelPendingFrames({ flushSubtitles: true });
@@ -1055,9 +909,7 @@ export function initApp() {
         if (!cameraEngine.isActive) {
           await cameraEngine.start({ videoElement: els.cameraPreview });
         } else {
-          focusReqSeq += 1;
-      hideFocusRing();
-      cameraEngine.stop();
+          cameraEngine.stop();
         }
       } catch (err) {
         showNotice(formatCameraErrorMessage(err), 'error');
@@ -1091,84 +943,8 @@ export function initApp() {
     });
   }
 
-  if (els.appShell) {
-    els.appShell.addEventListener('pointerdown', (event) => {
-      if (isOrientationBlocked) {
-        activePointerTap = null;
-        return;
-      }
-      if (
-        event.isPrimary === false ||
-        (event.pointerType === 'mouse' && event.button !== 0) ||
-        isTapFocusBlockedTarget(event.target)
-      ) {
-        activePointerTap = null;
-        return;
-      }
-      activePointerTap = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-      };
-    });
-
-    els.appShell.addEventListener('pointercancel', (event) => {
-      if (activePointerTap && event.pointerId === activePointerTap.pointerId) {
-        activePointerTap = null;
-      }
-    });
-
-    els.appShell.addEventListener('pointerup', async (event) => {
-      if (isOrientationBlocked) {
-        activePointerTap = null;
-        return;
-      }
-      if (!activePointerTap || event.pointerId !== activePointerTap.pointerId) {
-        return;
-      }
-      const { startX, startY } = activePointerTap;
-      activePointerTap = null;
-
-      if (Math.hypot(event.clientX - startX, event.clientY - startY) > 12) {
-        return;
-      }
-      if (
-        !isCameraActive ||
-        isCameraBusy ||
-        isSwitchingCamera ||
-        !canFocusCamera ||
-        sessionState === 'stopping'
-      ) {
-        return;
-      }
-      if (isTapFocusBlockedTarget(event.target) || !els.cameraPanel || !els.cameraPreview) {
-        return;
-      }
-
-      const normalized = mapViewportPointToNormalizedVideoPoint({
-        clientX: event.clientX,
-        clientY: event.clientY,
-        containerRect: els.cameraPanel.getBoundingClientRect(),
-        videoWidth: els.cameraPreview.videoWidth,
-        videoHeight: els.cameraPreview.videoHeight,
-        isMirrored: cameraFacingMode === 'user',
-      });
-      if (!normalized) {
-        return;
-      }
-
-      const reqSeq = ++focusReqSeq;
-      const focused = await cameraEngine.focusAtPoint(normalized);
-      if (focused && reqSeq === focusReqSeq && isCameraActive && canFocusCamera) {
-        showFocusRing(event.clientX, event.clientY);
-      }
-    });
-  }
-
   window.addEventListener('beforeunload', () => {
     cancelPendingFrames({ flushSubtitles: false });
-    focusReqSeq += 1;
-    hideFocusRing();
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.send(JSON.stringify({ type: 'stop' }));

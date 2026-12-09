@@ -188,91 +188,6 @@ function stopStreamTracks(stream) {
   }
 }
 
-function readTrackCapabilities(track) {
-  if (!track || typeof track.getCapabilities !== 'function') {
-    return null;
-  }
-  try {
-    return track.getCapabilities() ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function readSupportedConstraints(mediaDevices) {
-  if (!mediaDevices || typeof mediaDevices.getSupportedConstraints !== 'function') {
-    return null;
-  }
-  try {
-    return mediaDevices.getSupportedConstraints() ?? null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Determine whether a track's capabilities and browser-supported constraints
- * allow hardware tap-to-focus.
- *
- * @param {unknown} capabilities
- * @param {unknown} [supportedConstraints=null]
- * @returns {boolean}
- */
-export function supportsTapToFocus(capabilities, supportedConstraints = null) {
-  if (!capabilities || typeof capabilities !== 'object') {
-    return false;
-  }
-  const modes = Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
-  const hasAutoFocusMode = modes.includes('single-shot') || modes.includes('continuous');
-  if (!hasAutoFocusMode) {
-    return false;
-  }
-  const hasPointsOfInterest =
-    Boolean(capabilities.pointsOfInterest) ||
-    Boolean(
-      supportedConstraints &&
-        typeof supportedConstraints === 'object' &&
-        supportedConstraints.pointsOfInterest,
-    );
-  return hasPointsOfInterest;
-}
-
-/**
- * Build ordered fallback constraint sets for tap-to-focus at a normalized `{ x, y }` point in `[0, 1]`.
- *
- * @param {{ x: number, y: number }} point
- * @param {unknown} capabilities
- * @returns {Array<{ advanced: Array<Record<string, unknown>> }>}
- */
-export function buildTapToFocusConstraintSets(point, capabilities) {
-  if (
-    !point ||
-    typeof point !== 'object' ||
-    !Number.isFinite(point.x) ||
-    !Number.isFinite(point.y) ||
-    point.x < 0 ||
-    point.x > 1 ||
-    point.y < 0 ||
-    point.y > 1
-  ) {
-    return [];
-  }
-  const normalized = {
-    x: Number(point.x.toFixed(4)),
-    y: Number(point.y.toFixed(4)),
-  };
-  const modes = capabilities && Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
-  const candidates = [];
-  if (modes.includes('single-shot')) {
-    candidates.push({ advanced: [{ focusMode: 'single-shot', pointsOfInterest: [normalized] }] });
-  }
-  if (modes.includes('continuous')) {
-    candidates.push({ advanced: [{ focusMode: 'continuous', pointsOfInterest: [normalized] }] });
-  }
-  candidates.push({ advanced: [{ pointsOfInterest: [normalized] }] });
-  return candidates;
-}
-
 /**
  * Manages browser camera capture, JPEG downscaling, and periodic frame emission.
  */
@@ -284,9 +199,9 @@ export class CameraEngine {
    * @param {number} [options.jpegQuality]
    * @param {'environment' | 'user'} [options.initialFacingMode]
    * @param {(frame: { mimeType: string, data: string, width: number, height: number }) => void} [options.onFrame]
-   * @param {(state: { active: boolean, facingMode: 'environment' | 'user', canSwitchCamera: boolean, canFocus: boolean }) => void} [options.onStateChange]
+   * @param {(state: { active: boolean, facingMode: 'environment' | 'user', canSwitchCamera: boolean }) => void} [options.onStateChange]
    * @param {(error: Error) => void} [options.onError]
-   * @param {{ getUserMedia?: Function, enumerateDevices?: Function, getSupportedConstraints?: Function } | null} [options.mediaDevices]
+   * @param {{ getUserMedia?: Function, enumerateDevices?: Function } | null} [options.mediaDevices]
    * @param {() => HTMLCanvasElement | null} [options.createCanvas]
    * @param {(fn: Function, ms: number) => unknown} [options.setIntervalFn]
    * @param {(id: unknown) => void} [options.clearIntervalFn]
@@ -326,8 +241,6 @@ export class CameraEngine {
 
     this._active = false;
     this._canSwitchCamera = false;
-    this._canFocus = false;
-    this._videoTrack = null;
     this._opSeq = 0;
     this._stream = null;
     this._videoElement = null;
@@ -352,11 +265,6 @@ export class CameraEngine {
   /** @returns {boolean} */
   get canSwitchCamera() {
     return this._canSwitchCamera;
-  }
-
-  /** @returns {boolean} */
-  get canFocus() {
-    return this._canFocus;
   }
 
   /**
@@ -419,7 +327,6 @@ export class CameraEngine {
     const videoTracks =
       typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
     const primaryTrack = videoTracks[0] ?? null;
-    const canFocus = this._computeCanFocus(primaryTrack);
     const reportedFacingMode = primaryTrack?.getSettings?.()?.facingMode;
     const resolvedFacingMode =
       reportedFacingMode === 'user' || reportedFacingMode === 'environment'
@@ -430,8 +337,6 @@ export class CameraEngine {
     this._videoElement = videoElement;
     this._facingMode = resolvedFacingMode;
     this._canSwitchCamera = canSwitchCamera;
-    this._videoTrack = primaryTrack;
-    this._canFocus = canFocus;
     this._active = true;
 
     const tracks = typeof stream.getTracks === 'function' ? stream.getTracks() : videoTracks;
@@ -466,16 +371,6 @@ export class CameraEngine {
             this._loadedDataHandler = null;
           }
           if (this._active && this._videoElement === videoElement) {
-            const refreshedCanFocus = this._computeCanFocus(this._videoTrack);
-            if (refreshedCanFocus !== this._canFocus) {
-              this._canFocus = refreshedCanFocus;
-              this._onStateChange({
-                active: true,
-                facingMode: this._facingMode,
-                canSwitchCamera: this._canSwitchCamera,
-                canFocus: this._canFocus,
-              });
-            }
             this.captureNow();
           }
         };
@@ -493,15 +388,7 @@ export class CameraEngine {
       active: true,
       facingMode: this._facingMode,
       canSwitchCamera: this._canSwitchCamera,
-      canFocus: this._canFocus,
     });
-  }
-
-  _computeCanFocus(track) {
-    return supportsTapToFocus(
-      readTrackCapabilities(track),
-      readSupportedConstraints(this._mediaDevices),
-    );
   }
 
   async _acquireStream(targetFacingMode, opSeq) {
@@ -705,46 +592,6 @@ export class CameraEngine {
   }
 
   /**
-   * Request hardware tap-to-focus at a normalized video coordinate `{ x, y }` in `[0, 1]`.
-   * Resolves `true` if a constraint set was applied while the same camera session remained active,
-   * or `false` silently if unsupported, rejected, or superseded by stop/switchCamera.
-   *
-   * @param {{ x: number, y: number }} point
-   * @returns {Promise<boolean>}
-   */
-  async focusAtPoint(point) {
-    if (!this._active || !this._canFocus || !this._videoTrack) {
-      return false;
-    }
-    const track = this._videoTrack;
-    if (typeof track.applyConstraints !== 'function') {
-      return false;
-    }
-    const capabilities = readTrackCapabilities(track);
-    const supportedConstraints = readSupportedConstraints(this._mediaDevices);
-    if (!supportsTapToFocus(capabilities, supportedConstraints)) {
-      return false;
-    }
-    const candidates = buildTapToFocusConstraintSets(point, capabilities);
-    if (candidates.length === 0) {
-      return false;
-    }
-    const opSeq = this._opSeq;
-    for (const candidate of candidates) {
-      if (!this._active || this._opSeq !== opSeq || this._videoTrack !== track) {
-        return false;
-      }
-      try {
-        await track.applyConstraints(candidate);
-        return this._active && this._opSeq === opSeq && this._videoTrack === track;
-      } catch {
-        // Try next compatible constraint fallback silently
-      }
-    }
-    return false;
-  }
-
-  /**
    * Switch between front (`user`) and rear (`environment`) cameras, stopping
    * the current stream before acquiring the next one.
    *
@@ -776,8 +623,6 @@ export class CameraEngine {
     const wasActive = this._active;
     this._opSeq += 1;
     this._active = false;
-    this._canFocus = false;
-    this._videoTrack = null;
     this._isCapturing = false;
 
     if (this._intervalId !== null) {
@@ -818,7 +663,6 @@ export class CameraEngine {
         active: false,
         facingMode: this._facingMode,
         canSwitchCamera: this._canSwitchCamera,
-        canFocus: false,
       });
     }
   }

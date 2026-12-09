@@ -9,22 +9,13 @@ import {
   extractBase64FromDataUrl,
   formatCameraErrorMessage,
   createCameraOffFrame,
-  supportsTapToFocus,
-  buildTapToFocusConstraintSets,
   CameraEngine,
 } from '../../static/video/camera-engine.js';
 
-function createMockTrack({
-  facingMode = 'environment',
-  onStop = () => {},
-  capabilities = null,
-  applyConstraints = null,
-} = {}) {
+function createMockTrack({ facingMode = 'environment', onStop = () => {} } = {}) {
   const listeners = new Map();
-  const appliedConstraints = [];
-  const track = {
+  return {
     stopCalled: 0,
-    appliedConstraints,
     stop() {
       this.stopCalled += 1;
       onStop();
@@ -47,20 +38,6 @@ function createMockTrack({
       }
     },
   };
-  if (capabilities !== undefined) {
-    track.getCapabilities = () => capabilities;
-  }
-  if (typeof applyConstraints === 'function') {
-    track.applyConstraints = async (constraints) => {
-      appliedConstraints.push(constraints);
-      return applyConstraints(constraints);
-    };
-  } else if (capabilities) {
-    track.applyConstraints = async (constraints) => {
-      appliedConstraints.push(constraints);
-    };
-  }
-  return track;
 }
 
 function createMockStream(tracks) {
@@ -308,7 +285,7 @@ test('CameraEngine start() requests video-only media, binds videoElement, detect
   assert.equal(frames.length, 2);
 
   assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: true, canFocus: false },
+    { active: true, facingMode: 'environment', canSwitchCamera: true },
   ]);
 
   // Calling start() again while active is a no-op
@@ -552,8 +529,8 @@ test('CameraEngine stop() clears interval, stops tracks, clears srcObject, notif
   assert.equal(videoElement.srcObject, null);
   assert.equal(errors.length, 0);
   assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
-    { active: false, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
+    { active: true, facingMode: 'environment', canSwitchCamera: false },
+    { active: false, facingMode: 'environment', canSwitchCamera: false },
   ]);
 
   // Idempotent second stop()
@@ -592,8 +569,8 @@ test('CameraEngine handles unexpected track ended event by stopping cleanly and 
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /ended unexpectedly/i);
   assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
-    { active: false, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
+    { active: true, facingMode: 'environment', canSwitchCamera: false },
+    { active: false, facingMode: 'environment', canSwitchCamera: false },
   ]);
 });
 
@@ -786,424 +763,11 @@ test('CameraEngine offloads JPEG encoding via canvas.toBlob + FileReader and can
     toBlobCallbacks[2]({ size: 4 });
     assert.equal(readerInstances.length, 2);
 
-    engine.stop();
-    readerInstances[1].resolveWith('data:image/jpeg;base64,U1RBTEU=');
-    assert.equal(frames.length, 1);
-    assert.equal(errors.length, 0);
+  engine.stop();
+  readerInstances[1].resolveWith('data:image/jpeg;base64,U1RBTEU=');
+  assert.equal(frames.length, 1);
+  assert.equal(errors.length, 0);
   } finally {
     globalThis.FileReader = originalFileReader;
   }
-});
-
-test('supportsTapToFocus detects pointsOfInterest from capabilities or supportedConstraints and requires autofocus mode', () => {
-  // Real Android Chromium shape: pointsOfInterest on getSupportedConstraints(), focusMode on track capabilities
-  assert.equal(
-    supportsTapToFocus(
-      { focusMode: ['continuous', 'single-shot', 'manual'] },
-      { pointsOfInterest: true },
-    ),
-    true,
-  );
-  assert.equal(
-    supportsTapToFocus(
-      { focusMode: ['continuous'] },
-      { pointsOfInterest: true },
-    ),
-    true,
-  );
-
-  // Backward-compatible capability-only shape (no 2nd arg)
-  assert.equal(supportsTapToFocus({ pointsOfInterest: true, focusMode: ['single-shot'] }), true);
-  assert.equal(supportsTapToFocus({ pointsOfInterest: true, focusMode: ['continuous'] }), true);
-  assert.equal(
-    supportsTapToFocus({ pointsOfInterest: { min: 0, max: 1 }, focusMode: ['continuous', 'single-shot'] }),
-    true,
-  );
-
-  // Manual-only or fixed-focus cameras must return false even when pointsOfInterest is supported
-  assert.equal(
-    supportsTapToFocus({ focusMode: ['manual'] }, { pointsOfInterest: true }),
-    false,
-  );
-  assert.equal(
-    supportsTapToFocus({ pointsOfInterest: true, focusMode: ['manual'] }),
-    false,
-  );
-  assert.equal(
-    supportsTapToFocus({ focusMode: ['none'] }, { pointsOfInterest: true }),
-    false,
-  );
-  assert.equal(
-    supportsTapToFocus({}, { pointsOfInterest: true }),
-    false,
-  );
-  assert.equal(supportsTapToFocus({ pointsOfInterest: true, focusMode: [] }), false);
-  assert.equal(supportsTapToFocus({ pointsOfInterest: true, focusMode: ['none'] }), false);
-
-  // Browser without pointsOfInterest support
-  assert.equal(
-    supportsTapToFocus(
-      { focusMode: ['continuous', 'single-shot'] },
-      { focusMode: true },
-    ),
-    false,
-  );
-  assert.equal(supportsTapToFocus({ focusMode: ['continuous', 'single-shot'] }, null), false);
-  assert.equal(supportsTapToFocus({ focusMode: ['single-shot'] }), false);
-  assert.equal(supportsTapToFocus({ pointsOfInterest: false, focusMode: ['single-shot'] }), false);
-
-  // Invalid capabilities
-  assert.equal(supportsTapToFocus(null, { pointsOfInterest: true }), false);
-  assert.equal(supportsTapToFocus(undefined, { pointsOfInterest: true }), false);
-});
-
-test('buildTapToFocusConstraintSets builds ordered AF fallback candidates without manual and validates coordinates', () => {
-  assert.deepEqual(
-    buildTapToFocusConstraintSets(
-      { x: 0.123456, y: 0.876543 },
-      { pointsOfInterest: true, focusMode: ['manual', 'continuous', 'single-shot'] },
-    ),
-    [
-      { advanced: [{ focusMode: 'single-shot', pointsOfInterest: [{ x: 0.1235, y: 0.8765 }] }] },
-      { advanced: [{ focusMode: 'continuous', pointsOfInterest: [{ x: 0.1235, y: 0.8765 }] }] },
-      { advanced: [{ pointsOfInterest: [{ x: 0.1235, y: 0.8765 }] }] },
-    ],
-  );
-
-  assert.deepEqual(
-    buildTapToFocusConstraintSets(
-      { x: 0.5, y: 0.5 },
-      { pointsOfInterest: true, focusMode: ['continuous'] },
-    ),
-    [
-      { advanced: [{ focusMode: 'continuous', pointsOfInterest: [{ x: 0.5, y: 0.5 }] }] },
-      { advanced: [{ pointsOfInterest: [{ x: 0.5, y: 0.5 }] }] },
-    ],
-  );
-
-  assert.deepEqual(buildTapToFocusConstraintSets(null, { pointsOfInterest: true }), []);
-  assert.deepEqual(buildTapToFocusConstraintSets({ x: -0.01, y: 0.5 }, {}), []);
-  assert.deepEqual(buildTapToFocusConstraintSets({ x: 1.01, y: 0.5 }, {}), []);
-  assert.deepEqual(buildTapToFocusConstraintSets({ x: 0.5, y: Number.NaN }, {}), []);
-});
-
-test('CameraEngine.focusAtPoint applies constraints without emitting extra frames', async () => {
-  const frames = [];
-  const states = [];
-  const errors = [];
-  const track = createMockTrack({
-    facingMode: 'environment',
-    capabilities: { pointsOfInterest: true, focusMode: ['continuous', 'single-shot'] },
-  });
-  const stream = createMockStream([track]);
-  const videoElement = createMockVideoElement({
-    readyState: 4,
-    videoWidth: 1280,
-    videoHeight: 720,
-  });
-  const timers = createMockTimers();
-
-  const engine = new CameraEngine({
-    onFrame: (frame) => frames.push(frame),
-    onStateChange: (state) => states.push(state),
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return stream;
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement });
-  assert.equal(engine.canFocus, true);
-  assert.equal(frames.length, 1);
-  assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: true },
-  ]);
-
-  const focused = await engine.focusAtPoint({ x: 0.25, y: 0.75 });
-  assert.equal(focused, true);
-  assert.deepEqual(track.appliedConstraints, [
-    { advanced: [{ focusMode: 'single-shot', pointsOfInterest: [{ x: 0.25, y: 0.75 }] }] },
-  ]);
-  assert.equal(frames.length, 1);
-  assert.equal(errors.length, 0);
-
-  engine.stop();
-  assert.equal(engine.canFocus, false);
-});
-
-test('CameraEngine.focusAtPoint falls back silently on rejection and returns false when unsupported or all rejected', async () => {
-  const errors = [];
-  let attempt = 0;
-  const fallbackTrack = createMockTrack({
-    capabilities: { pointsOfInterest: true, focusMode: ['single-shot', 'continuous'] },
-    applyConstraints: async () => {
-      attempt += 1;
-      if (attempt === 1) {
-        throw new Error('single-shot unsupported');
-      }
-    },
-  });
-  const timers = createMockTimers();
-  const engine = new CameraEngine({
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return createMockStream([fallbackTrack]);
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement: createMockVideoElement() });
-  assert.equal(await engine.focusAtPoint({ x: 0.5, y: 0.5 }), true);
-  assert.equal(fallbackTrack.appliedConstraints.length, 2);
-  assert.deepEqual(fallbackTrack.appliedConstraints[1], {
-    advanced: [{ focusMode: 'continuous', pointsOfInterest: [{ x: 0.5, y: 0.5 }] }],
-  });
-  assert.equal(errors.length, 0);
-  engine.stop();
-
-  const rejectAllTrack = createMockTrack({
-    capabilities: { pointsOfInterest: true, focusMode: ['single-shot'] },
-    applyConstraints: async () => {
-      throw new Error('hardware rejected');
-    },
-  });
-  const rejectEngine = new CameraEngine({
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return createMockStream([rejectAllTrack]);
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-  await rejectEngine.start({ videoElement: createMockVideoElement() });
-  assert.equal(await rejectEngine.focusAtPoint({ x: 0.5, y: 0.5 }), false);
-  assert.equal(errors.length, 0);
-  rejectEngine.stop();
-
-  const unsupportedTrack = createMockTrack({ capabilities: undefined });
-  const unsupportedEngine = new CameraEngine({
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return createMockStream([unsupportedTrack]);
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-  await unsupportedEngine.start({ videoElement: createMockVideoElement() });
-  assert.equal(unsupportedEngine.canFocus, false);
-  assert.equal(await unsupportedEngine.focusAtPoint({ x: 0.5, y: 0.5 }), false);
-  assert.equal(errors.length, 0);
-  unsupportedEngine.stop();
-});
-
-test('CameraEngine.focusAtPoint returns false if stop() interrupts pending applyConstraints and updates canFocus on switchCamera()', async () => {
-  let resolveFocus;
-  const rearTrack = createMockTrack({
-    facingMode: 'environment',
-    capabilities: { pointsOfInterest: true, focusMode: ['single-shot'] },
-    applyConstraints: () =>
-      new Promise((resolve) => {
-        resolveFocus = resolve;
-      }),
-  });
-  const frontTrack = createMockTrack({
-    facingMode: 'user',
-    capabilities: null,
-  });
-  const timers = createMockTimers();
-  const states = [];
-
-  const engine = new CameraEngine({
-    initialFacingMode: 'environment',
-    onStateChange: (state) => states.push(state),
-    mediaDevices: {
-      async getUserMedia(constraints) {
-        const facing = constraints.video.facingMode.ideal;
-        return createMockStream([facing === 'user' ? frontTrack : rearTrack]);
-      },
-      async enumerateDevices() {
-        return [
-          { kind: 'videoinput', deviceId: 'cam-rear' },
-          { kind: 'videoinput', deviceId: 'cam-front' },
-        ];
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement: createMockVideoElement() });
-  assert.equal(engine.canFocus, true);
-
-  const focusPromise = engine.focusAtPoint({ x: 0.4, y: 0.6 });
-  engine.stop();
-  resolveFocus();
-  assert.equal(await focusPromise, false);
-  assert.equal(engine.canFocus, false);
-
-  await engine.start({ videoElement: createMockVideoElement() });
-  assert.equal(engine.canFocus, true);
-
-  await engine.switchCamera();
-  assert.equal(engine.facingMode, 'user');
-  assert.equal(engine.canFocus, false);
-  assert.equal(await engine.focusAtPoint({ x: 0.5, y: 0.5 }), false);
-
-  engine.stop();
-  assert.equal(engine.canFocus, false);
-  assert.equal(states[states.length - 1].canFocus, false);
-});
-
-test('CameraEngine.focusAtPoint supports Android Chromium getSupportedConstraints() without track pointsOfInterest', async () => {
-  const frames = [];
-  const states = [];
-  const errors = [];
-  const track = createMockTrack({
-    facingMode: 'environment',
-    capabilities: { focusMode: ['continuous', 'single-shot', 'manual'] },
-  });
-  const stream = createMockStream([track]);
-  const videoElement = createMockVideoElement({
-    readyState: 4,
-    videoWidth: 1280,
-    videoHeight: 720,
-  });
-  const timers = createMockTimers();
-
-  const engine = new CameraEngine({
-    onFrame: (frame) => frames.push(frame),
-    onStateChange: (state) => states.push(state),
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return stream;
-      },
-      getSupportedConstraints() {
-        return { pointsOfInterest: true, focusMode: true };
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement });
-  assert.equal(engine.canFocus, true);
-  assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: true },
-  ]);
-  assert.equal(frames.length, 1);
-
-  const focused = await engine.focusAtPoint({ x: 0.25, y: 0.75 });
-  assert.equal(focused, true);
-  assert.deepEqual(track.appliedConstraints, [
-    { advanced: [{ focusMode: 'single-shot', pointsOfInterest: [{ x: 0.25, y: 0.75 }] }] },
-  ]);
-  assert.equal(frames.length, 1);
-  assert.equal(errors.length, 0);
-
-  engine.stop();
-});
-
-test('CameraEngine refreshes canFocus on loadeddata when Android HAL exposes focusMode after start()', async () => {
-  const states = [];
-  let currentCapabilities = {};
-  const track = createMockTrack({
-    facingMode: 'environment',
-  });
-  track.getCapabilities = () => currentCapabilities;
-  track.applyConstraints = async (constraints) => {
-    track.appliedConstraints.push(constraints);
-  };
-  const stream = createMockStream([track]);
-  const videoElement = createMockVideoElement({
-    readyState: 0,
-    videoWidth: 0,
-    videoHeight: 0,
-  });
-  const timers = createMockTimers();
-
-  const engine = new CameraEngine({
-    onStateChange: (state) => states.push(state),
-    mediaDevices: {
-      async getUserMedia() {
-        return stream;
-      },
-      getSupportedConstraints() {
-        return { pointsOfInterest: true };
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement });
-  assert.equal(engine.canFocus, false);
-  assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
-  ]);
-
-  currentCapabilities = { focusMode: ['continuous', 'single-shot'] };
-  videoElement.readyState = 2;
-  videoElement.videoWidth = 1280;
-  videoElement.videoHeight = 720;
-  videoElement.emit('loadeddata');
-
-  assert.equal(engine.canFocus, true);
-  assert.deepEqual(states, [
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: false },
-    { active: true, facingMode: 'environment', canSwitchCamera: false, canFocus: true },
-  ]);
-
-  assert.equal(await engine.focusAtPoint({ x: 0.5, y: 0.5 }), true);
-  engine.stop();
-});
-
-test('CameraEngine handles throwing mediaDevices.getSupportedConstraints() safely without breaking start()', async () => {
-  const errors = [];
-  const track = createMockTrack({
-    facingMode: 'environment',
-    capabilities: { focusMode: ['continuous', 'single-shot'] },
-  });
-  const timers = createMockTimers();
-
-  const engine = new CameraEngine({
-    onError: (err) => errors.push(err),
-    mediaDevices: {
-      async getUserMedia() {
-        return createMockStream([track]);
-      },
-      getSupportedConstraints() {
-        throw new Error('getSupportedConstraints failed');
-      },
-    },
-    createCanvas: () => createMockCanvas(),
-    setIntervalFn: timers.setIntervalFn,
-    clearIntervalFn: timers.clearIntervalFn,
-  });
-
-  await engine.start({ videoElement: createMockVideoElement() });
-  assert.equal(engine.isActive, true);
-  assert.equal(engine.canFocus, false);
-  assert.equal(await engine.focusAtPoint({ x: 0.5, y: 0.5 }), false);
-  assert.equal(errors.length, 0);
-
-  engine.stop();
 });

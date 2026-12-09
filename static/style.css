@@ -78,21 +78,25 @@
 
   /* Camera-active translucent overlay tokens */
   --camera-backdrop-bg: #0b1120;
-  --camera-glass-blur: 6px;
-  --camera-text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9), 0 0 10px rgba(0, 0, 0, 0.45);
-  --camera-overlay-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+  --camera-glass-blur: 3px;
+  --camera-text-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.95),
+    0 0 6px rgba(0, 0, 0, 0.72),
+    0 0 14px rgba(0, 0, 0, 0.42);
+  --camera-icon-shadow: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.9));
+  --camera-overlay-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
 
-  /* Translucent glass surfaces (when backdrop-filter is supported) */
-  --camera-subtitle-bg: rgba(15, 23, 42, 0.34);
-  --camera-subtitle-bg-fallback: rgba(15, 23, 42, 0.56);
+  /* Ultra-sheer translucent glass surfaces (when backdrop-filter is supported) */
+  --camera-subtitle-bg: rgba(15, 23, 42, 0.18);
+  --camera-subtitle-bg-fallback: rgba(15, 23, 42, 0.36);
   --camera-subtitle-border: rgba(255, 255, 255, 0.24);
-  --camera-subtitle-label: rgba(241, 245, 249, 0.94);
-  --camera-subtitle-placeholder: rgba(248, 250, 252, 0.92);
+  --camera-subtitle-label: rgba(248, 250, 252, 0.96);
+  --camera-subtitle-placeholder: rgba(248, 250, 252, 0.94);
 
-  --camera-pill-bg: rgba(15, 23, 42, 0.34);
-  --camera-pill-bg-fallback: rgba(15, 23, 42, 0.56);
-  --camera-pill-hover-bg: rgba(15, 23, 42, 0.52);
-  --camera-pill-hover-bg-fallback: rgba(15, 23, 42, 0.72);
+  --camera-pill-bg: rgba(15, 23, 42, 0.18);
+  --camera-pill-bg-fallback: rgba(15, 23, 42, 0.36);
+  --camera-pill-hover-bg: rgba(15, 23, 42, 0.32);
+  --camera-pill-hover-bg-fallback: rgba(15, 23, 42, 0.50);
 
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
 }
@@ -372,41 +376,6 @@ button:focus-visible {
   transform: scaleX(-1);
 }
 
-.camera-focus-ring {
-  position: absolute;
-  left: var(--focus-x, 50%);
-  top: var(--focus-y, 50%);
-  width: 72px;
-  height: 72px;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
-  border: 2.5px solid #facc15;
-  box-shadow:
-    0 0 0 2px rgba(15, 23, 42, 0.55),
-    inset 0 0 0 1.5px rgba(15, 23, 42, 0.45);
-  pointer-events: none;
-  z-index: 2;
-}
-
-.camera-focus-ring[data-animating="true"] {
-  animation: focusReticlePulse 0.38s ease-out forwards;
-}
-
-@keyframes focusReticlePulse {
-  0% {
-    transform: translate(-50%, -50%) scale(1.35);
-    opacity: 0.25;
-  }
-  35% {
-    transform: translate(-50%, -50%) scale(0.95);
-    opacity: 1;
-  }
-  100% {
-    transform: translate(-50%, -50%) scale(1);
-    opacity: 0.92;
-  }
-}
-
 .camera-overlay {
   flex-shrink: 0;
   display: flex;
@@ -488,6 +457,10 @@ button:focus-visible {
   outline-offset: 2px;
 }
 
+.camera-switch-btn svg {
+  filter: var(--camera-icon-shadow);
+}
+
 .subtitle-card {
   flex: 1;
   min-height: 0;
@@ -541,7 +514,6 @@ button:focus-visible {
 /* Camera-active translucent overlay mode */
 .app-shell[data-camera-active="true"] .subtitle-stage {
   justify-content: space-between;
-  touch-action: manipulation;
 }
 
 .app-shell[data-camera-active="true"] .subtitle-card {
@@ -580,9 +552,13 @@ button:focus-visible {
   border-width: 1.5px;
 }
 
+.app-shell[data-camera-active="true"] .status-dot {
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.55);
+}
+
 .app-shell[data-camera-active="true"] .status-banner[data-state="idle"] {
-  background-color: rgba(15, 23, 42, 0.56);
-  border-color: rgba(255, 255, 255, 0.28);
+  background-color: rgba(15, 23, 42, 0.34);
+  border-color: rgba(255, 255, 255, 0.30);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="idle"] .status-dot {
@@ -590,8 +566,8 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="connecting"] {
-  background-color: rgba(180, 83, 9, 0.62);
-  border-color: rgba(251, 191, 36, 0.62);
+  background-color: rgba(180, 83, 9, 0.38);
+  border-color: rgba(251, 191, 36, 0.65);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="connecting"] .status-dot {
@@ -599,8 +575,8 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="listening"] {
-  background-color: rgba(21, 128, 61, 0.62);
-  border-color: rgba(74, 222, 128, 0.62);
+  background-color: rgba(21, 128, 61, 0.38);
+  border-color: rgba(74, 222, 128, 0.65);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="listening"] .status-dot {
@@ -608,8 +584,8 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="searching"] {
-  background-color: rgba(29, 78, 216, 0.62);
-  border-color: rgba(96, 165, 250, 0.62);
+  background-color: rgba(29, 78, 216, 0.38);
+  border-color: rgba(96, 165, 250, 0.65);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="searching"] .status-dot {
@@ -617,8 +593,8 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="speaking"] {
-  background-color: rgba(109, 40, 217, 0.62);
-  border-color: rgba(192, 132, 252, 0.62);
+  background-color: rgba(109, 40, 217, 0.38);
+  border-color: rgba(192, 132, 252, 0.65);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="speaking"] .status-dot {
@@ -626,8 +602,8 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="stopping"] {
-  background-color: rgba(51, 65, 85, 0.58);
-  border-color: rgba(203, 213, 225, 0.42);
+  background-color: rgba(51, 65, 85, 0.36);
+  border-color: rgba(203, 213, 225, 0.44);
 }
 
 .app-shell[data-camera-active="true"] .status-banner[data-state="stopping"] .status-dot {
@@ -641,29 +617,29 @@ button:focus-visible {
 }
 
 .app-shell[data-camera-active="true"] .notice-banner[data-kind="info"] {
-  background-color: rgba(30, 58, 138, 0.68);
-  border-color: rgba(147, 197, 253, 0.68);
+  background-color: rgba(30, 58, 138, 0.44);
+  border-color: rgba(147, 197, 253, 0.70);
 }
 
 .app-shell[data-camera-active="true"] .notice-banner[data-kind="warning"] {
-  background-color: rgba(146, 64, 14, 0.70);
-  border-color: rgba(252, 211, 77, 0.72);
+  background-color: rgba(146, 64, 14, 0.46);
+  border-color: rgba(252, 211, 77, 0.75);
 }
 
 .app-shell[data-camera-active="true"] .notice-banner[data-kind="error"] {
-  background-color: rgba(153, 27, 27, 0.72);
-  border-color: rgba(252, 165, 165, 0.72);
+  background-color: rgba(153, 27, 27, 0.48);
+  border-color: rgba(252, 165, 165, 0.75);
 }
 
 .app-shell[data-camera-active="true"] .notice-dismiss {
-  background-color: rgba(255, 255, 255, 0.16);
+  background-color: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.65);
   color: var(--text-on-dark);
   text-shadow: var(--camera-text-shadow);
 }
 
 .app-shell[data-camera-active="true"] .notice-dismiss:hover {
-  background-color: rgba(255, 255, 255, 0.28);
+  background-color: rgba(255, 255, 255, 0.24);
 }
 
 .app-shell[data-camera-active="true"] .call-btn {
@@ -673,39 +649,43 @@ button:focus-visible {
   text-shadow: var(--camera-text-shadow);
 }
 
+.app-shell[data-camera-active="true"] .call-btn-icon {
+  filter: var(--camera-icon-shadow);
+}
+
 .app-shell[data-camera-active="true"] .call-btn[data-state="idle"] {
-  background-color: rgba(21, 128, 61, 0.64);
-  border-color: rgba(134, 239, 172, 0.50);
+  background-color: rgba(21, 128, 61, 0.40);
+  border-color: rgba(134, 239, 172, 0.55);
 }
 
 .app-shell[data-camera-active="true"] .call-btn[data-state="idle"]:hover:not(:disabled) {
-  background-color: rgba(22, 101, 52, 0.76);
+  background-color: rgba(22, 101, 52, 0.54);
 }
 
 .app-shell[data-camera-active="true"] .call-btn[data-state="connecting"],
 .app-shell[data-camera-active="true"] .call-btn[data-state="listening"],
 .app-shell[data-camera-active="true"] .call-btn[data-state="searching"],
 .app-shell[data-camera-active="true"] .call-btn[data-state="speaking"] {
-  background-color: rgba(185, 28, 28, 0.66);
-  border-color: rgba(252, 165, 165, 0.52);
+  background-color: rgba(185, 28, 28, 0.42);
+  border-color: rgba(252, 165, 165, 0.58);
 }
 
 .app-shell[data-camera-active="true"] .call-btn[data-state="connecting"]:hover:not(:disabled),
 .app-shell[data-camera-active="true"] .call-btn[data-state="listening"]:hover:not(:disabled),
 .app-shell[data-camera-active="true"] .call-btn[data-state="searching"]:hover:not(:disabled),
 .app-shell[data-camera-active="true"] .call-btn[data-state="speaking"]:hover:not(:disabled) {
-  background-color: rgba(153, 27, 27, 0.78);
+  background-color: rgba(153, 27, 27, 0.56);
 }
 
 .app-shell[data-camera-active="true"] .call-btn[data-state="stopping"],
 .app-shell[data-camera-active="true"] .call-btn:disabled {
-  background-color: rgba(71, 85, 105, 0.58);
-  border-color: rgba(203, 213, 225, 0.36);
+  background-color: rgba(71, 85, 105, 0.36);
+  border-color: rgba(203, 213, 225, 0.40);
   box-shadow: none;
 }
 
 .app-shell[data-camera-active="true"] .call-btn::after {
-  background-color: rgba(239, 68, 68, 0.28);
+  background-color: rgba(239, 68, 68, 0.20);
 }
 
 .app-shell[data-camera-active="true"] .camera-btn {
@@ -715,27 +695,31 @@ button:focus-visible {
   text-shadow: var(--camera-text-shadow);
 }
 
+.app-shell[data-camera-active="true"] .camera-btn-icon {
+  filter: var(--camera-icon-shadow);
+}
+
 .app-shell[data-camera-active="true"] .camera-btn[data-active="false"] {
-  background-color: rgba(15, 23, 42, 0.60);
-  border-color: rgba(255, 255, 255, 0.34);
+  background-color: rgba(15, 23, 42, 0.38);
+  border-color: rgba(255, 255, 255, 0.38);
 }
 
 .app-shell[data-camera-active="true"] .camera-btn[data-active="false"]:hover:not(:disabled) {
-  background-color: rgba(15, 23, 42, 0.74);
+  background-color: rgba(15, 23, 42, 0.52);
 }
 
 .app-shell[data-camera-active="true"] .camera-btn[data-active="true"] {
-  background-color: rgba(29, 78, 216, 0.64);
-  border-color: rgba(147, 197, 253, 0.52);
+  background-color: rgba(29, 78, 216, 0.40);
+  border-color: rgba(147, 197, 253, 0.58);
 }
 
 .app-shell[data-camera-active="true"] .camera-btn[data-active="true"]:hover:not(:disabled) {
-  background-color: rgba(30, 64, 175, 0.76);
+  background-color: rgba(30, 64, 175, 0.54);
 }
 
 .app-shell[data-camera-active="true"] .camera-btn:disabled {
-  background-color: rgba(71, 85, 105, 0.58);
-  border-color: rgba(203, 213, 225, 0.36);
+  background-color: rgba(71, 85, 105, 0.36);
+  border-color: rgba(203, 213, 225, 0.40);
   box-shadow: none;
 }
 
@@ -765,86 +749,86 @@ button:focus-visible {
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="idle"] {
-    background-color: rgba(15, 23, 42, 0.36);
+    background-color: rgba(15, 23, 42, 0.16);
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="connecting"] {
-    background-color: rgba(180, 83, 9, 0.40);
+    background-color: rgba(180, 83, 9, 0.20);
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="listening"] {
-    background-color: rgba(21, 128, 61, 0.40);
+    background-color: rgba(21, 128, 61, 0.20);
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="searching"] {
-    background-color: rgba(29, 78, 216, 0.40);
+    background-color: rgba(29, 78, 216, 0.20);
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="speaking"] {
-    background-color: rgba(109, 40, 217, 0.40);
+    background-color: rgba(109, 40, 217, 0.20);
   }
 
   .app-shell[data-camera-active="true"] .status-banner[data-state="stopping"] {
-    background-color: rgba(51, 65, 85, 0.38);
+    background-color: rgba(51, 65, 85, 0.18);
   }
 
   .app-shell[data-camera-active="true"] .notice-banner[data-kind="info"] {
-    background-color: rgba(30, 58, 138, 0.44);
+    background-color: rgba(30, 58, 138, 0.26);
   }
 
   .app-shell[data-camera-active="true"] .notice-banner[data-kind="warning"] {
-    background-color: rgba(146, 64, 14, 0.46);
+    background-color: rgba(146, 64, 14, 0.28);
   }
 
   .app-shell[data-camera-active="true"] .notice-banner[data-kind="error"] {
-    background-color: rgba(153, 27, 27, 0.48);
+    background-color: rgba(153, 27, 27, 0.30);
   }
 
   .app-shell[data-camera-active="true"] .call-btn[data-state="idle"] {
-    background-color: rgba(21, 128, 61, 0.40);
+    background-color: rgba(21, 128, 61, 0.22);
   }
 
   .app-shell[data-camera-active="true"] .call-btn[data-state="idle"]:hover:not(:disabled) {
-    background-color: rgba(22, 101, 52, 0.54);
+    background-color: rgba(22, 101, 52, 0.36);
   }
 
   .app-shell[data-camera-active="true"] .call-btn[data-state="connecting"],
   .app-shell[data-camera-active="true"] .call-btn[data-state="listening"],
   .app-shell[data-camera-active="true"] .call-btn[data-state="searching"],
   .app-shell[data-camera-active="true"] .call-btn[data-state="speaking"] {
-    background-color: rgba(185, 28, 28, 0.42);
+    background-color: rgba(185, 28, 28, 0.24);
   }
 
   .app-shell[data-camera-active="true"] .call-btn[data-state="connecting"]:hover:not(:disabled),
   .app-shell[data-camera-active="true"] .call-btn[data-state="listening"]:hover:not(:disabled),
   .app-shell[data-camera-active="true"] .call-btn[data-state="searching"]:hover:not(:disabled),
   .app-shell[data-camera-active="true"] .call-btn[data-state="speaking"]:hover:not(:disabled) {
-    background-color: rgba(153, 27, 27, 0.56);
+    background-color: rgba(153, 27, 27, 0.38);
   }
 
   .app-shell[data-camera-active="true"] .call-btn[data-state="stopping"],
   .app-shell[data-camera-active="true"] .call-btn:disabled {
-    background-color: rgba(71, 85, 105, 0.38);
+    background-color: rgba(71, 85, 105, 0.18);
   }
 
   .app-shell[data-camera-active="true"] .camera-btn[data-active="false"] {
-    background-color: rgba(15, 23, 42, 0.38);
+    background-color: rgba(15, 23, 42, 0.20);
   }
 
   .app-shell[data-camera-active="true"] .camera-btn[data-active="false"]:hover:not(:disabled) {
-    background-color: rgba(15, 23, 42, 0.52);
+    background-color: rgba(15, 23, 42, 0.34);
   }
 
   .app-shell[data-camera-active="true"] .camera-btn[data-active="true"] {
-    background-color: rgba(29, 78, 216, 0.40);
+    background-color: rgba(29, 78, 216, 0.22);
   }
 
   .app-shell[data-camera-active="true"] .camera-btn[data-active="true"]:hover:not(:disabled) {
-    background-color: rgba(30, 64, 175, 0.54);
+    background-color: rgba(30, 64, 175, 0.36);
   }
 
   .app-shell[data-camera-active="true"] .camera-btn:disabled {
-    background-color: rgba(71, 85, 105, 0.38);
+    background-color: rgba(71, 85, 105, 0.18);
   }
 }
 
@@ -1280,11 +1264,6 @@ button:focus-visible {
 
   .call-btn[data-state="listening"] .call-btn-icon {
     transform: none;
-  }
-
-  .camera-focus-ring[data-animating="true"] {
-    transform: translate(-50%, -50%) scale(1);
-    opacity: 1;
   }
 
   .orientation-guard-icon {
