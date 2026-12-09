@@ -5,6 +5,8 @@ use std::time::Duration;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Local};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +24,8 @@ use crate::tavily::TavilyClient;
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const CHANNEL_CAPACITY: usize = 64;
+const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
+const MAX_VIDEO_FRAME_BASE64_LEN: usize = MAX_VIDEO_FRAME_BYTES.div_ceil(3) * 4;
 
 /// Control messages sent from the browser client to the backend over WebSocket.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -36,6 +40,11 @@ pub enum ClientControlMessage {
     },
     Text {
         text: String,
+    },
+    VideoFrame {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        data: String,
     },
     AudioStreamEnd,
     Stop,
@@ -88,6 +97,7 @@ enum StartWaitOutcome {
 
 enum GeminiCommand {
     AudioPcm(Vec<u8>),
+    VideoFrame { mime_type: String, data: Vec<u8> },
     AudioStreamEnd,
     Text(String),
     ToolResponse(Vec<FunctionResponsePayload>),
@@ -118,6 +128,11 @@ pub fn build_effective_system_instruction(
     }
 
     sections.push(format!("Current local date and time: {timestamp}."));
+
+    sections.push(
+        "When the user shares live camera frames, combine what is visible in the frames with their spoken request to answer naturally and concisely. If the most recent video frame shows a dark screen labeled \"CAMERA OFF\", the user has turned off their camera and you can no longer see them or their surroundings—do NOT describe earlier frames as if you currently see them; if asked what you see right now, clearly state that the camera is currently off and invite them to turn it back on, and resume describing live visuals once normal camera frames arrive again. If they ask you to look at something while no camera frames have been received, politely ask them to turn on the camera."
+            .to_string(),
+    );
 
     if web_search_enabled {
         sections.push(format!(
@@ -277,6 +292,9 @@ async fn run_gemini_writer_loop(
     while let Some(cmd) = cmd_rx.recv().await {
         let result = match cmd {
             GeminiCommand::AudioPcm(pcm) => gemini_tx.send_audio_pcm(&pcm).await,
+            GeminiCommand::VideoFrame { mime_type, data } => {
+                gemini_tx.send_video_frame(&mime_type, &data).await
+            }
             GeminiCommand::AudioStreamEnd => gemini_tx.send_audio_stream_end().await,
             GeminiCommand::Text(text) => gemini_tx.send_text(&text).await,
             GeminiCommand::ToolResponse(responses) => {
@@ -560,6 +578,29 @@ async fn run_inbound_loop(
                             break;
                         }
                     }
+                    Ok(ClientControlMessage::VideoFrame { mime_type, data }) => {
+                        match decode_and_validate_video_frame(&mime_type, &data) {
+                            Ok((mime_type, data)) => {
+                                match gemini_cmd_tx
+                                    .try_send(GeminiCommand::VideoFrame { mime_type, data })
+                                {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        tracing::debug!(
+                                            "Dropping video frame due to upstream backpressure"
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        let _ = shutdown_tx.send(true);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                tracing::debug!(reason, "Ignoring invalid video frame");
+                            }
+                        }
+                    }
                     Ok(ClientControlMessage::AudioStreamEnd) => {
                         if gemini_cmd_tx
                             .send(GeminiCommand::AudioStreamEnd)
@@ -584,6 +625,39 @@ async fn run_inbound_loop(
             }
         }
     }
+}
+
+fn decode_and_validate_video_frame(
+    mime_type: &str,
+    base64_data: &str,
+) -> Result<(String, Vec<u8>), &'static str> {
+    let normalized_mime = mime_type.trim().to_ascii_lowercase();
+    if !matches!(
+        normalized_mime.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    ) {
+        return Err("unsupported video frame mimeType");
+    }
+
+    let trimmed_data = base64_data.trim();
+    if trimmed_data.is_empty() {
+        return Err("empty video frame payload");
+    }
+    if trimmed_data.len() > MAX_VIDEO_FRAME_BASE64_LEN {
+        return Err("video frame base64 payload exceeds maximum length");
+    }
+
+    let decoded = STANDARD
+        .decode(trimmed_data)
+        .map_err(|_| "invalid base64 video frame payload")?;
+    if decoded.is_empty() {
+        return Err("decoded video frame payload is empty");
+    }
+    if decoded.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err("decoded video frame exceeds maximum byte size");
+    }
+
+    Ok((normalized_mime, decoded))
 }
 
 fn map_gemini_event(event: GeminiEvent) -> Option<Message> {
@@ -631,8 +705,6 @@ mod tests {
     use axum::http::HeaderMap;
     use axum::routing::post;
     use axum::{Json, Router};
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
     use chrono::TimeZone;
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
@@ -684,6 +756,7 @@ mod tests {
         let with_search = build_effective_system_instruction("Be concise.", true, fixed_now);
         assert!(with_search.contains("Be concise."));
         assert!(with_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30"));
+        assert!(with_search.contains("CAMERA OFF"));
         assert!(with_search.contains("web_search"));
         assert!(with_search.contains("MUST call"));
 
@@ -692,6 +765,7 @@ mod tests {
         assert!(
             without_search.contains("Current local date and time: Wednesday, 2026-12-09 14:30")
         );
+        assert!(without_search.contains("CAMERA OFF"));
         assert!(!without_search.contains("web_search"));
     }
 
@@ -730,6 +804,10 @@ mod tests {
             assert!(
                 setup_json["setup"].get("tools").is_none(),
                 "tools must be omitted when enableWebSearch is overridden to false"
+            );
+            assert_eq!(
+                setup_json["setup"]["contextWindowCompression"]["slidingWindow"],
+                json!({})
             );
 
             // 2. Reply with setupComplete.
@@ -1321,6 +1399,200 @@ mod tests {
                 web_search_enabled: false,
             }
         );
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
+        axum_handle.abort();
+    }
+
+    #[test]
+    fn decode_and_validate_video_frame_accepts_valid_and_rejects_invalid_inputs() {
+        let payload = vec![0xFF_u8, 0xD8, 0xFF, 0xE0];
+        let encoded = STANDARD.encode(&payload);
+
+        assert_eq!(
+            decode_and_validate_video_frame("  IMAGE/JPEG ", &encoded),
+            Ok(("image/jpeg".to_string(), payload.clone()))
+        );
+        assert_eq!(
+            decode_and_validate_video_frame("image/png", &encoded),
+            Ok(("image/png".to_string(), payload.clone()))
+        );
+        assert_eq!(
+            decode_and_validate_video_frame("image/webp", &encoded),
+            Ok(("image/webp".to_string(), payload))
+        );
+
+        assert!(decode_and_validate_video_frame("image/gif", &encoded).is_err());
+        assert!(decode_and_validate_video_frame("video/mp4", &encoded).is_err());
+        assert!(decode_and_validate_video_frame("image/jpeg", "   ").is_err());
+        assert!(decode_and_validate_video_frame("image/jpeg", "not!valid!base64").is_err());
+
+        // Oversized before decode (string length guard).
+        let huge_b64 = "A".repeat(MAX_VIDEO_FRAME_BASE64_LEN + 4);
+        assert!(decode_and_validate_video_frame("image/jpeg", &huge_b64).is_err());
+
+        // Oversized after decode (decoded byte length guard: 1 MiB + 1 byte).
+        let over_limit_bytes = vec![0xAB_u8; MAX_VIDEO_FRAME_BYTES + 1];
+        let over_limit_b64 = STANDARD.encode(&over_limit_bytes);
+        assert_eq!(over_limit_b64.len(), MAX_VIDEO_FRAME_BASE64_LEN);
+        assert!(decode_and_validate_video_frame("image/jpeg", &over_limit_b64).is_err());
+
+        // Exactly at 1 MiB limit succeeds.
+        let exact_limit_bytes = vec![0xAB_u8; MAX_VIDEO_FRAME_BYTES];
+        let exact_limit_b64 = STANDARD.encode(&exact_limit_bytes);
+        assert_eq!(
+            decode_and_validate_video_frame("image/jpeg", &exact_limit_b64)
+                .expect("1 MiB frame should be accepted")
+                .1
+                .len(),
+            MAX_VIDEO_FRAME_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_video_frame_forwarding_and_invalid_frame_resilience() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let expected_video_bytes = vec![0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let expected_video_b64 = STANDARD.encode(&expected_video_bytes);
+        let expected_video_b64_clone = expected_video_b64.clone();
+
+        let mock_gemini_task = tokio::spawn(async move {
+            let (stream, _) = mock_listener.accept().await.expect("accept gemini conn");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("gemini ws handshake");
+
+            let _setup_frame = ws.next().await.expect("setup frame").expect("valid frame");
+            ws.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete");
+
+            // 1. Expect valid realtimeInput.video frame.
+            let video_frame = ws.next().await.expect("video frame").expect("valid frame");
+            let video_json: Value = match video_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("video json"),
+                other => panic!("expected text video frame, got {other:?}"),
+            };
+            assert_eq!(
+                video_json,
+                json!({
+                    "realtimeInput": {
+                        "video": {
+                            "mimeType": "image/jpeg",
+                            "data": expected_video_b64_clone
+                        }
+                    }
+                })
+            );
+
+            // 2. Invalid video frames must have been dropped; next frames are audio and text.
+            let audio_frame = ws.next().await.expect("audio frame").expect("valid frame");
+            let audio_json: Value = match audio_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("audio json"),
+                other => panic!("expected text audio frame, got {other:?}"),
+            };
+            assert_eq!(
+                audio_json["realtimeInput"]["audio"]["data"],
+                json!(STANDARD.encode([5_u8, 6, 7, 8]))
+            );
+
+            let text_frame = ws.next().await.expect("text frame").expect("valid frame");
+            let text_json: Value = match text_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("text json"),
+                other => panic!("expected text turn frame, got {other:?}"),
+            };
+            assert_eq!(
+                text_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!("What do you see?")
+            );
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (axum_addr, axum_handle) = spawn_axum_server(test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        ))
+        .await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let _ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+
+        // Send valid video_frame.
+        let valid_video_msg = serde_json::to_string(&json!({
+            "type": "video_frame",
+            "mimeType": "image/jpeg",
+            "data": expected_video_b64
+        }))
+        .unwrap();
+        client_ws
+            .send(TungsteniteMessage::Text(valid_video_msg.into()))
+            .await
+            .expect("send valid video_frame");
+
+        // Send invalid video_frame messages (unsupported MIME type, invalid base64).
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"video_frame","mimeType":"image/gif","data":"AAAA"}"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send unsupported mime video_frame");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"video_frame","mimeType":"image/jpeg","data":"!!!invalid!!!"}"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send invalid base64 video_frame");
+
+        // Subsequent binary audio and text turn in the same session must still succeed.
+        client_ws
+            .send(TungsteniteMessage::Binary(vec![5, 6, 7, 8].into()))
+            .await
+            .expect("send binary audio");
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"text","text":"What do you see?"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send text");
 
         client_ws
             .send(TungsteniteMessage::Text(

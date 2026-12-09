@@ -23,9 +23,29 @@
     </div>
 
     <main class="subtitle-stage">
+      <section id="camera-panel" class="camera-panel" aria-label="Xem trước camera" hidden>
+        <video id="camera-preview" class="camera-preview" autoplay playsinline muted data-mirrored="false"></video>
+        <div class="camera-overlay">
+          <span id="camera-badge" class="camera-badge" data-streaming="false">
+            <span class="camera-badge-dot" aria-hidden="true"></span>
+            <span id="camera-badge-text">Xem trước camera</span>
+          </span>
+          <button id="camera-switch-btn" class="camera-switch-btn" type="button" aria-label="Đổi camera trước hoặc sau" hidden>
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
+              <path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" />
+              <circle cx="12" cy="12" r="3" />
+              <path d="m18 22-3-3 3-3" />
+              <path d="m6 2 3 3-3 3" />
+            </svg>
+            <span>Đổi camera</span>
+          </button>
+        </div>
+      </section>
+
       <section id="subtitle-card" class="subtitle-card" aria-live="polite" aria-atomic="false">
         <p id="subtitle-label" class="subtitle-label">Trợ lý trả lời</p>
-        <div id="subtitle-text" class="subtitle-text" data-empty="true">Bấm nút bên dưới rồi nói chuyện tự nhiên. Lời trả lời sẽ hiện chữ lớn ở đây.</div>
+        <div id="subtitle-text" class="subtitle-text" data-empty="true">Bấm nút bên dưới để nói chuyện. Bạn có thể bật camera nếu muốn trợ lý nhìn thấy vật xung quanh.</div>
       </section>
     </main>
 
@@ -43,6 +63,22 @@
         </span>
         <span id="call-btn-label" class="call-btn-label">Bấm để nói</span>
         <span id="call-btn-hint" class="call-btn-hint">Chạm 1 lần để bắt đầu</span>
+      </button>
+      <button id="camera-btn" class="camera-btn" type="button" data-active="false" aria-pressed="false">
+        <span class="camera-btn-icon" aria-hidden="true">
+          <svg class="icon-camera-on" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+            <circle cx="12" cy="13" r="3" />
+          </svg>
+          <svg class="icon-camera-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+            <line x1="2" y1="2" x2="22" y2="22" />
+            <path d="M7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16" />
+            <path d="M9.5 4h5L17 7h3a2 2 0 0 1 2 2v7.5" />
+            <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+          </svg>
+        </span>
+        <span id="camera-btn-label" class="camera-btn-label">Bật camera</span>
+        <span id="camera-btn-hint" class="camera-btn-hint">Cho trợ lý nhìn thấy</span>
       </button>
     </footer>
   </div>

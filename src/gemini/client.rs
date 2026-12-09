@@ -14,8 +14,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use crate::config::AppConfig;
 use crate::gemini::protocol::{
     FunctionResponsePayload, GeminiEvent, build_audio_stream_end_message,
-    build_client_text_message, build_realtime_audio_message, build_setup_message,
-    build_tool_response_message, parse_server_message,
+    build_client_text_message, build_realtime_audio_message, build_realtime_video_message,
+    build_setup_message, build_tool_response_message, parse_server_message,
 };
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -68,6 +68,15 @@ impl GeminiSender {
     /// Send a chunk of 16kHz PCM audio to Gemini.
     pub async fn send_audio_pcm(&mut self, pcm_bytes: &[u8]) -> Result<()> {
         let msg = build_realtime_audio_message(pcm_bytes);
+        self.send_json(&msg).await
+    }
+
+    /// Send a single video frame (e.g., JPEG/PNG/WebP) to Gemini.
+    pub async fn send_video_frame(&mut self, mime_type: &str, image_bytes: &[u8]) -> Result<()> {
+        if image_bytes.is_empty() || mime_type.trim().is_empty() {
+            return Ok(());
+        }
+        let msg = build_realtime_video_message(mime_type, image_bytes);
         self.send_json(&msg).await
     }
 
@@ -374,6 +383,21 @@ mod tests {
                 json!(STANDARD.encode([1_u8, 2, 3, 4]))
             );
 
+            // Receive client video frame.
+            let video_frame = ws.next().await.expect("video frame").expect("valid frame");
+            let video_json: Value = match video_frame {
+                Message::Text(txt) => serde_json::from_str(&txt).expect("valid video json"),
+                other => panic!("expected text video frame, got {other:?}"),
+            };
+            assert_eq!(
+                video_json["realtimeInput"]["video"]["mimeType"],
+                json!("image/jpeg")
+            );
+            assert_eq!(
+                video_json["realtimeInput"]["video"]["data"],
+                json!(STANDARD.encode([0xFF_u8, 0xD8, 0xFF, 0xE0]))
+            );
+
             // Receive client text turn.
             let text_frame = ws.next().await.expect("text frame").expect("valid frame");
             let text_json: Value = match text_frame {
@@ -463,6 +487,19 @@ mod tests {
             .send_audio_pcm(&[1, 2, 3, 4])
             .await
             .expect("send audio");
+        // Empty image bytes or blank MIME type should be ignored without sending.
+        sender
+            .send_video_frame("image/jpeg", &[])
+            .await
+            .expect("ignore empty video bytes");
+        sender
+            .send_video_frame("   ", &[0xFF, 0xD8])
+            .await
+            .expect("ignore blank video mime type");
+        sender
+            .send_video_frame("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0])
+            .await
+            .expect("send video");
         sender.send_text("Hello Gemini").await.expect("send text");
 
         let tool_events = receiver

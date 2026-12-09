@@ -1,4 +1,11 @@
 import { VoiceAudioEngine } from './audio/audio-engine.js';
+import {
+  CameraEngine,
+  createCameraOffFrame,
+  formatCameraErrorMessage,
+} from './video/camera-engine.js';
+
+export const MAX_WS_BUFFERED_BYTES_FOR_VIDEO = 512 * 1024;
 
 const FALLBACK_CONFIG = {
   model: 'gemini-4-live',
@@ -35,9 +42,50 @@ export function appendTranscriptChunk(existing, delta) {
 }
 
 /**
+ * Check whether the WebSocket is ready and unblocked enough to send a video frame.
+ *
+ * @param {{ sessionState: string, wsReadyState: number, wsBufferedAmount?: number, openState?: number }} params
+ * @returns {boolean}
+ */
+export function shouldSendVideoFrame({
+  sessionState,
+  wsReadyState,
+  wsBufferedAmount = 0,
+  openState = 1,
+}) {
+  return (
+    sessionState === 'active' &&
+    wsReadyState === openState &&
+    Number.isFinite(wsBufferedAmount) &&
+    wsBufferedAmount <= MAX_WS_BUFFERED_BYTES_FOR_VIDEO
+  );
+}
+
+/**
+ * Determine whether a one-shot "CAMERA OFF" sentinel frame should be sent
+ * after a camera state transition.
+ *
+ * @param {{ wasCameraActive: boolean, isCameraActive: boolean, isSwitchingCamera?: boolean, sessionState: string }} params
+ * @returns {boolean}
+ */
+export function shouldSendCameraOffFrame({
+  wasCameraActive,
+  isCameraActive,
+  isSwitchingCamera = false,
+  sessionState,
+}) {
+  return (
+    Boolean(wasCameraActive) &&
+    !isCameraActive &&
+    !isSwitchingCamera &&
+    sessionState === 'active'
+  );
+}
+
+/**
  * Derive status banner and primary call button copy/state from session flags.
  *
- * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean, isBargeInActive?: boolean }} flags
+ * @param {{ sessionState: string, isPlaying?: boolean, isSearching?: boolean, isBargeInActive?: boolean, isCameraActive?: boolean }} flags
  * @returns {{ state: string, statusText: string, buttonLabel: string, buttonHint: string, showStopIcon: boolean }}
  */
 export function deriveUiStatus({
@@ -45,6 +93,7 @@ export function deriveUiStatus({
   isPlaying = false,
   isSearching = false,
   isBargeInActive = false,
+  isCameraActive = false,
 }) {
   if (sessionState === 'connecting') {
     return {
@@ -85,7 +134,7 @@ export function deriveUiStatus({
     }
     return {
       state: 'listening',
-      statusText: 'Đang nghe bạn nói...',
+      statusText: isCameraActive ? 'Đang nghe và xem qua camera...' : 'Đang nghe bạn nói...',
       buttonLabel: 'Bấm để dừng',
       buttonHint: 'Nói tự nhiên, chạm để dừng',
       showStopIcon: true,
@@ -169,6 +218,16 @@ export function initApp() {
     callBtnHint: document.getElementById('call-btn-hint'),
     iconMic: document.querySelector('#call-btn .icon-mic'),
     iconStop: document.querySelector('#call-btn .icon-stop'),
+    cameraPanel: document.getElementById('camera-panel'),
+    cameraPreview: document.getElementById('camera-preview'),
+    cameraBadge: document.getElementById('camera-badge'),
+    cameraBadgeText: document.getElementById('camera-badge-text'),
+    cameraSwitchBtn: document.getElementById('camera-switch-btn'),
+    cameraBtn: document.getElementById('camera-btn'),
+    cameraBtnLabel: document.getElementById('camera-btn-label'),
+    cameraBtnHint: document.getElementById('camera-btn-hint'),
+    iconCameraOn: document.querySelector('#camera-btn .icon-camera-on'),
+    iconCameraOff: document.querySelector('#camera-btn .icon-camera-off'),
   };
 
   let appConfig = { ...FALLBACK_CONFIG };
@@ -176,6 +235,11 @@ export function initApp() {
   let isPlaying = false;
   let isSearching = false;
   let isBargeInActive = false;
+  let isCameraActive = false;
+  let cameraFacingMode = 'environment';
+  let canSwitchCamera = false;
+  let isCameraBusy = false;
+  let isSwitchingCamera = false;
   let ws = null;
   let stopPromise = null;
   let subtitleState = {
@@ -215,6 +279,63 @@ export function initApp() {
     },
   });
 
+  const cameraEngine = new CameraEngine({
+    onFrame({ mimeType, data }) {
+      if (
+        ws &&
+        shouldSendVideoFrame({
+          sessionState,
+          wsReadyState: ws.readyState,
+          wsBufferedAmount: ws.bufferedAmount,
+          openState: WebSocket.OPEN,
+        })
+      ) {
+        ws.send(JSON.stringify({ type: 'video_frame', mimeType, data }));
+      }
+    },
+    onStateChange({ active, facingMode, canSwitchCamera: canSwitch }) {
+      const wasCameraActive = isCameraActive;
+      isCameraActive = Boolean(active);
+      cameraFacingMode = facingMode === 'user' ? 'user' : 'environment';
+      canSwitchCamera = Boolean(canSwitch);
+      if (
+        shouldSendCameraOffFrame({
+          wasCameraActive,
+          isCameraActive,
+          isSwitchingCamera,
+          sessionState,
+        })
+      ) {
+        sendCameraOffSentinel();
+      }
+      syncUi();
+    },
+    onError(err) {
+      showNotice(formatCameraErrorMessage(err), 'error');
+    },
+  });
+
+  function sendCameraOffSentinel() {
+    if (
+      !ws ||
+      !shouldSendVideoFrame({
+        sessionState,
+        wsReadyState: ws.readyState,
+        wsBufferedAmount: ws.bufferedAmount,
+        openState: WebSocket.OPEN,
+      })
+    ) {
+      return;
+    }
+
+    const frame = createCameraOffFrame();
+    if (!frame) {
+      return;
+    }
+
+    ws.send(JSON.stringify({ type: 'video_frame', mimeType: frame.mimeType, data: frame.data }));
+  }
+
   function showNotice(message, kind = 'info') {
     els.noticeText.textContent = message;
     els.noticeBanner.dataset.kind = kind;
@@ -227,7 +348,13 @@ export function initApp() {
   }
 
   function syncUi() {
-    const status = deriveUiStatus({ sessionState, isPlaying, isSearching, isBargeInActive });
+    const status = deriveUiStatus({
+      sessionState,
+      isPlaying,
+      isSearching,
+      isBargeInActive,
+      isCameraActive,
+    });
     els.statusBanner.dataset.state = status.state;
     els.statusText.textContent = status.statusText;
 
@@ -245,6 +372,49 @@ export function initApp() {
 
     if (sessionState !== 'active' || isSearching || (isPlaying && !isBargeInActive)) {
       els.callBtn.style.setProperty('--level', '0');
+    }
+
+    const showCameraPanel = isCameraActive || isSwitchingCamera;
+    if (els.cameraPanel) {
+      els.cameraPanel.hidden = !showCameraPanel;
+    }
+    if (els.cameraPreview) {
+      els.cameraPreview.dataset.mirrored = cameraFacingMode === 'user' ? 'true' : 'false';
+    }
+    if (els.cameraBadge) {
+      const isStreaming = isCameraActive && sessionState === 'active';
+      els.cameraBadge.dataset.streaming = isStreaming ? 'true' : 'false';
+      if (els.cameraBadgeText) {
+        els.cameraBadgeText.textContent = isStreaming
+          ? 'Đang chia sẻ camera'
+          : 'Xem trước camera';
+      }
+    }
+    if (els.cameraSwitchBtn) {
+      els.cameraSwitchBtn.hidden = !(canSwitchCamera && showCameraPanel);
+      els.cameraSwitchBtn.disabled = isCameraBusy || sessionState === 'stopping';
+    }
+    if (els.cameraBtn) {
+      els.cameraBtn.dataset.active = isCameraActive ? 'true' : 'false';
+      els.cameraBtn.setAttribute('aria-pressed', isCameraActive ? 'true' : 'false');
+      els.cameraBtn.disabled = isCameraBusy || sessionState === 'stopping';
+    }
+    if (els.iconCameraOn) {
+      els.iconCameraOn.hidden = isCameraActive;
+    }
+    if (els.iconCameraOff) {
+      els.iconCameraOff.hidden = !isCameraActive;
+    }
+    if (els.cameraBtnLabel) {
+      els.cameraBtnLabel.textContent =
+        isCameraBusy && !isCameraActive
+          ? 'Đang mở...'
+          : isCameraActive
+            ? 'Tắt camera'
+            : 'Bật camera';
+    }
+    if (els.cameraBtnHint) {
+      els.cameraBtnHint.textContent = isCameraActive ? 'Đang bật' : 'Cho trợ lý nhìn thấy';
     }
   }
 
@@ -318,6 +488,9 @@ export function initApp() {
         sessionState = 'active';
         isSearching = false;
         syncUi();
+        if (cameraEngine.isActive) {
+          cameraEngine.captureNow();
+        }
         break;
       case 'tool_status':
         if (msg.status === 'searching') {
@@ -489,6 +662,7 @@ export function initApp() {
         }
       }
 
+      cameraEngine.stop();
       await audioEngine.stop();
       endAssistantTurn();
       isSearching = false;
@@ -515,6 +689,51 @@ export function initApp() {
     }
   });
 
+  if (els.cameraBtn) {
+    els.cameraBtn.addEventListener('click', async () => {
+      if (isCameraBusy || sessionState === 'stopping') {
+        return;
+      }
+      isCameraBusy = true;
+      syncUi();
+      try {
+        if (!cameraEngine.isActive) {
+          await cameraEngine.start({ videoElement: els.cameraPreview });
+        } else {
+          cameraEngine.stop();
+        }
+      } catch (err) {
+        showNotice(formatCameraErrorMessage(err), 'error');
+      } finally {
+        isCameraBusy = false;
+        syncUi();
+      }
+    });
+  }
+
+  if (els.cameraSwitchBtn) {
+    els.cameraSwitchBtn.addEventListener('click', async () => {
+      if (isCameraBusy || !cameraEngine.isActive || sessionState === 'stopping') {
+        return;
+      }
+      isCameraBusy = true;
+      isSwitchingCamera = true;
+      syncUi();
+      try {
+        await cameraEngine.switchCamera();
+      } catch (err) {
+        showNotice(formatCameraErrorMessage(err), 'error');
+        if (!cameraEngine.isActive && sessionState === 'active') {
+          sendCameraOffSentinel();
+        }
+      } finally {
+        isSwitchingCamera = false;
+        isCameraBusy = false;
+        syncUi();
+      }
+    });
+  }
+
   window.addEventListener('beforeunload', () => {
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
@@ -524,6 +743,7 @@ export function initApp() {
         // Ignore errors on unload
       }
     }
+    cameraEngine.stop();
     void audioEngine.stop();
   });
 

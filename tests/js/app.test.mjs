@@ -2,8 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+  MAX_WS_BUFFERED_BYTES_FOR_VIDEO,
   appendTranscriptChunk,
   deriveUiStatus,
+  shouldSendVideoFrame,
+  shouldSendCameraOffFrame,
   updateSubtitleState,
   formatMicErrorMessage,
 } from '../../static/app.js';
@@ -147,4 +150,219 @@ test('formatMicErrorMessage maps browser media errors to clear Vietnamese guidan
   assert.match(formatMicErrorMessage({ name: 'TrackStartError' }), /ứng dụng khác/);
   assert.match(formatMicErrorMessage(new Error('Unknown failure')), /Chưa mở được micro/);
   assert.match(formatMicErrorMessage(null), /Chưa mở được micro/);
+});
+
+test('deriveUiStatus adapts listening copy when isCameraActive is true without changing other states', () => {
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: false,
+      isSearching: false,
+      isCameraActive: true,
+    }),
+    {
+      state: 'listening',
+      statusText: 'Đang nghe và xem qua camera...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Nói tự nhiên, chạm để dừng',
+      showStopIcon: true,
+    },
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: true,
+      isSearching: false,
+      isBargeInActive: true,
+      isCameraActive: true,
+    }),
+    {
+      state: 'listening',
+      statusText: 'Đang nghe và xem qua camera...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Nói tự nhiên, chạm để dừng',
+      showStopIcon: true,
+    },
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: true,
+      isSearching: false,
+      isCameraActive: true,
+    }),
+    {
+      state: 'speaking',
+      statusText: 'Trợ lý đang trả lời...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Bạn có thể nói chen bất cứ lúc nào',
+      showStopIcon: true,
+    },
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'active',
+      isPlaying: false,
+      isSearching: true,
+      isCameraActive: true,
+    }),
+    {
+      state: 'searching',
+      statusText: 'Đang tra cứu thông tin...',
+      buttonLabel: 'Bấm để dừng',
+      buttonHint: 'Chạm 1 lần để kết thúc',
+      showStopIcon: true,
+    },
+  );
+
+  assert.deepEqual(
+    deriveUiStatus({
+      sessionState: 'idle',
+      isCameraActive: true,
+    }),
+    {
+      state: 'idle',
+      statusText: 'Sẵn sàng nói chuyện',
+      buttonLabel: 'Bấm để nói',
+      buttonHint: 'Chạm 1 lần để bắt đầu',
+      showStopIcon: false,
+    },
+  );
+});
+
+test('shouldSendVideoFrame enforces active session, open socket, and backpressure limit', () => {
+  assert.equal(
+    shouldSendVideoFrame({
+      sessionState: 'active',
+      wsReadyState: 1,
+      wsBufferedAmount: 0,
+    }),
+    true,
+  );
+
+  assert.equal(
+    shouldSendVideoFrame({
+      sessionState: 'active',
+      wsReadyState: 1,
+      wsBufferedAmount: MAX_WS_BUFFERED_BYTES_FOR_VIDEO,
+    }),
+    true,
+  );
+
+  for (const sessionState of ['idle', 'connecting', 'stopping']) {
+    assert.equal(
+      shouldSendVideoFrame({
+        sessionState,
+        wsReadyState: 1,
+        wsBufferedAmount: 0,
+      }),
+      false,
+    );
+  }
+
+  for (const wsReadyState of [0, 2, 3]) {
+    assert.equal(
+      shouldSendVideoFrame({
+        sessionState: 'active',
+        wsReadyState,
+        wsBufferedAmount: 0,
+      }),
+      false,
+    );
+  }
+
+  assert.equal(
+    shouldSendVideoFrame({
+      sessionState: 'active',
+      wsReadyState: 1,
+      wsBufferedAmount: MAX_WS_BUFFERED_BYTES_FOR_VIDEO + 1,
+    }),
+    false,
+  );
+
+  assert.equal(
+    shouldSendVideoFrame({
+      sessionState: 'active',
+      wsReadyState: 1,
+      wsBufferedAmount: Number.NaN,
+    }),
+    false,
+  );
+});
+
+test('shouldSendCameraOffFrame returns true only on non-switching active->inactive transition during active session', () => {
+  // Active -> inactive during active session without switching
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: true,
+      isCameraActive: false,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    true,
+  );
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: true,
+      isCameraActive: false,
+      sessionState: 'active',
+    }),
+    true,
+  );
+
+  // Active -> inactive while switching camera
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: true,
+      isCameraActive: false,
+      isSwitchingCamera: true,
+      sessionState: 'active',
+    }),
+    false,
+  );
+
+  // Active -> inactive when session is stopping, idle, or connecting
+  for (const sessionState of ['stopping', 'idle', 'connecting']) {
+    assert.equal(
+      shouldSendCameraOffFrame({
+        wasCameraActive: true,
+        isCameraActive: false,
+        isSwitchingCamera: false,
+        sessionState,
+      }),
+      false,
+    );
+  }
+
+  // Inactive -> inactive or inactive -> active
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: false,
+      isCameraActive: false,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: false,
+      isCameraActive: true,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    false,
+  );
+  assert.equal(
+    shouldSendCameraOffFrame({
+      wasCameraActive: true,
+      isCameraActive: true,
+      isSwitchingCamera: false,
+      sessionState: 'active',
+    }),
+    false,
+  );
 });

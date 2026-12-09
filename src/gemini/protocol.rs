@@ -124,6 +124,10 @@ pub fn build_setup_message(
 
     setup.insert("inputAudioTranscription".to_string(), json!({}));
     setup.insert("outputAudioTranscription".to_string(), json!({}));
+    setup.insert(
+        "contextWindowCompression".to_string(),
+        json!({ "slidingWindow": {} }),
+    );
 
     json!({ "setup": Value::Object(setup) })
 }
@@ -135,6 +139,19 @@ pub fn build_realtime_audio_message(pcm_bytes: &[u8]) -> Value {
         "realtimeInput": {
             "audio": {
                 "mimeType": AUDIO_PCM_MIME_TYPE,
+                "data": encoded
+            }
+        }
+    })
+}
+
+/// Build a `realtimeInput` message carrying a single video frame.
+pub fn build_realtime_video_message(mime_type: &str, image_bytes: &[u8]) -> Value {
+    let encoded = STANDARD.encode(image_bytes);
+    json!({
+        "realtimeInput": {
+            "video": {
+                "mimeType": mime_type,
                 "data": encoded
             }
         }
@@ -414,12 +431,20 @@ mod tests {
             with_instruction_and_search["setup"]["outputAudioTranscription"],
             json!({})
         );
+        assert_eq!(
+            with_instruction_and_search["setup"]["contextWindowCompression"],
+            json!({ "slidingWindow": {} })
+        );
 
         let without_instruction_or_search =
             build_setup_message("models/gemini-4-live", "Puck", "   \n\t ", false);
         assert_eq!(
             without_instruction_or_search["setup"]["model"],
             json!("models/gemini-4-live")
+        );
+        assert_eq!(
+            without_instruction_or_search["setup"]["contextWindowCompression"],
+            json!({ "slidingWindow": {} })
         );
         assert!(
             without_instruction_or_search["setup"]
@@ -443,6 +468,19 @@ mod tests {
                     "audio": {
                         "mimeType": "audio/pcm;rate=16000",
                         "data": STANDARD.encode([1, 2, 3, 4])
+                    }
+                }
+            })
+        );
+
+        let video_msg = build_realtime_video_message("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0]);
+        assert_eq!(
+            video_msg,
+            json!({
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": "image/jpeg",
+                        "data": STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0])
                     }
                 }
             })
