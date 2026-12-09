@@ -199,21 +199,42 @@ function readTrackCapabilities(track) {
   }
 }
 
+function readSupportedConstraints(mediaDevices) {
+  if (!mediaDevices || typeof mediaDevices.getSupportedConstraints !== 'function') {
+    return null;
+  }
+  try {
+    return mediaDevices.getSupportedConstraints() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Determine whether a track's capabilities support hardware tap-to-focus.
+ * Determine whether a track's capabilities and browser-supported constraints
+ * allow hardware tap-to-focus.
  *
  * @param {unknown} capabilities
+ * @param {unknown} [supportedConstraints=null]
  * @returns {boolean}
  */
-export function supportsTapToFocus(capabilities) {
+export function supportsTapToFocus(capabilities, supportedConstraints = null) {
   if (!capabilities || typeof capabilities !== 'object') {
     return false;
   }
-  const hasPointsOfInterest = Boolean(capabilities.pointsOfInterest);
   const modes = Array.isArray(capabilities.focusMode) ? capabilities.focusMode : [];
-  const hasSupportedMode =
-    modes.includes('single-shot') || modes.includes('continuous') || modes.includes('manual');
-  return hasPointsOfInterest && hasSupportedMode;
+  const hasAutoFocusMode = modes.includes('single-shot') || modes.includes('continuous');
+  if (!hasAutoFocusMode) {
+    return false;
+  }
+  const hasPointsOfInterest =
+    Boolean(capabilities.pointsOfInterest) ||
+    Boolean(
+      supportedConstraints &&
+        typeof supportedConstraints === 'object' &&
+        supportedConstraints.pointsOfInterest,
+    );
+  return hasPointsOfInterest;
 }
 
 /**
@@ -248,9 +269,6 @@ export function buildTapToFocusConstraintSets(point, capabilities) {
   if (modes.includes('continuous')) {
     candidates.push({ advanced: [{ focusMode: 'continuous', pointsOfInterest: [normalized] }] });
   }
-  if (modes.includes('manual')) {
-    candidates.push({ advanced: [{ focusMode: 'manual', pointsOfInterest: [normalized] }] });
-  }
   candidates.push({ advanced: [{ pointsOfInterest: [normalized] }] });
   return candidates;
 }
@@ -268,7 +286,7 @@ export class CameraEngine {
    * @param {(frame: { mimeType: string, data: string, width: number, height: number }) => void} [options.onFrame]
    * @param {(state: { active: boolean, facingMode: 'environment' | 'user', canSwitchCamera: boolean, canFocus: boolean }) => void} [options.onStateChange]
    * @param {(error: Error) => void} [options.onError]
-   * @param {{ getUserMedia?: Function, enumerateDevices?: Function } | null} [options.mediaDevices]
+   * @param {{ getUserMedia?: Function, enumerateDevices?: Function, getSupportedConstraints?: Function } | null} [options.mediaDevices]
    * @param {() => HTMLCanvasElement | null} [options.createCanvas]
    * @param {(fn: Function, ms: number) => unknown} [options.setIntervalFn]
    * @param {(id: unknown) => void} [options.clearIntervalFn]
@@ -401,7 +419,7 @@ export class CameraEngine {
     const videoTracks =
       typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : [];
     const primaryTrack = videoTracks[0] ?? null;
-    const canFocus = supportsTapToFocus(readTrackCapabilities(primaryTrack));
+    const canFocus = this._computeCanFocus(primaryTrack);
     const reportedFacingMode = primaryTrack?.getSettings?.()?.facingMode;
     const resolvedFacingMode =
       reportedFacingMode === 'user' || reportedFacingMode === 'environment'
@@ -448,6 +466,16 @@ export class CameraEngine {
             this._loadedDataHandler = null;
           }
           if (this._active && this._videoElement === videoElement) {
+            const refreshedCanFocus = this._computeCanFocus(this._videoTrack);
+            if (refreshedCanFocus !== this._canFocus) {
+              this._canFocus = refreshedCanFocus;
+              this._onStateChange({
+                active: true,
+                facingMode: this._facingMode,
+                canSwitchCamera: this._canSwitchCamera,
+                canFocus: this._canFocus,
+              });
+            }
             this.captureNow();
           }
         };
@@ -467,6 +495,13 @@ export class CameraEngine {
       canSwitchCamera: this._canSwitchCamera,
       canFocus: this._canFocus,
     });
+  }
+
+  _computeCanFocus(track) {
+    return supportsTapToFocus(
+      readTrackCapabilities(track),
+      readSupportedConstraints(this._mediaDevices),
+    );
   }
 
   async _acquireStream(targetFacingMode, opSeq) {
@@ -686,7 +721,8 @@ export class CameraEngine {
       return false;
     }
     const capabilities = readTrackCapabilities(track);
-    if (!supportsTapToFocus(capabilities)) {
+    const supportedConstraints = readSupportedConstraints(this._mediaDevices);
+    if (!supportsTapToFocus(capabilities, supportedConstraints)) {
       return false;
     }
     const candidates = buildTapToFocusConstraintSets(point, capabilities);
