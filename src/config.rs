@@ -22,6 +22,7 @@ pub struct AppConfig {
     pub gemini_thinking_level: Option<ThinkingLevel>,
     pub gemini_proactive_video: bool,
     pub gemini_session_resumption: bool,
+    pub gemini_greet_on_connect: bool,
 }
 
 impl fmt::Debug for AppConfig {
@@ -39,6 +40,7 @@ impl fmt::Debug for AppConfig {
             .field("gemini_thinking_level", &self.gemini_thinking_level)
             .field("gemini_proactive_video", &self.gemini_proactive_video)
             .field("gemini_session_resumption", &self.gemini_session_resumption)
+            .field("gemini_greet_on_connect", &self.gemini_greet_on_connect)
             .finish()
     }
 }
@@ -93,6 +95,7 @@ impl AppConfig {
 
         let gemini_proactive_video = lookup_bool(&lookup, "GEMINI_PROACTIVE_VIDEO", true)?;
         let gemini_session_resumption = lookup_bool(&lookup, "GEMINI_SESSION_RESUMPTION", true)?;
+        let gemini_greet_on_connect = lookup_bool(&lookup, "GEMINI_GREET_ON_CONNECT", true)?;
 
         Ok(Self {
             gemini_api_key,
@@ -106,6 +109,7 @@ impl AppConfig {
             gemini_thinking_level,
             gemini_proactive_video,
             gemini_session_resumption,
+            gemini_greet_on_connect,
         })
     }
 
@@ -185,6 +189,7 @@ mod tests {
         assert_eq!(cfg.gemini_thinking_level, None);
         assert!(cfg.gemini_proactive_video);
         assert!(cfg.gemini_session_resumption);
+        assert!(cfg.gemini_greet_on_connect);
     }
 
     #[test]
@@ -303,6 +308,7 @@ mod tests {
             ("GEMINI_THINKING_LEVEL", " \t\n "),
             ("GEMINI_PROACTIVE_VIDEO", "  "),
             ("GEMINI_SESSION_RESUMPTION", ""),
+            ("GEMINI_GREET_ON_CONNECT", "  "),
         ]))
         .expect("whitespace optional fields should fall back to defaults");
 
@@ -310,6 +316,7 @@ mod tests {
         assert_eq!(whitespace_cfg.gemini_thinking_level, None);
         assert!(whitespace_cfg.gemini_proactive_video);
         assert!(whitespace_cfg.gemini_session_resumption);
+        assert!(whitespace_cfg.gemini_greet_on_connect);
 
         let override_cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
@@ -319,6 +326,7 @@ mod tests {
             ("GEMINI_THINKING_LEVEL", "MEDIUM"),
             ("GEMINI_PROACTIVE_VIDEO", "false"),
             ("GEMINI_SESSION_RESUMPTION", "0"),
+            ("GEMINI_GREET_ON_CONNECT", "false"),
         ]))
         .expect("valid Gemini 4 Live overrides should succeed");
 
@@ -329,6 +337,16 @@ mod tests {
         );
         assert!(!override_cfg.gemini_proactive_video);
         assert!(!override_cfg.gemini_session_resumption);
+        assert!(!override_cfg.gemini_greet_on_connect);
+
+        let zero_greet_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "gemini-4-live"),
+            ("GEMINI_VOICE", "Aoede"),
+            ("GEMINI_GREET_ON_CONNECT", "0"),
+        ]))
+        .expect("GEMINI_GREET_ON_CONNECT=0 should succeed");
+        assert!(!zero_greet_cfg.gemini_greet_on_connect);
     }
 
     #[test]
@@ -346,7 +364,11 @@ mod tests {
                 .contains("GEMINI_THINKING_LEVEL")
         );
 
-        for key in ["GEMINI_PROACTIVE_VIDEO", "GEMINI_SESSION_RESUMPTION"] {
+        for key in [
+            "GEMINI_PROACTIVE_VIDEO",
+            "GEMINI_SESSION_RESUMPTION",
+            "GEMINI_GREET_ON_CONNECT",
+        ] {
             let err = AppConfig::from_lookup(map_lookup(&[
                 ("GEMINI_API_KEY", "k"),
                 ("GEMINI_MODEL", "gemini-4-live"),

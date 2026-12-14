@@ -302,6 +302,7 @@ mod tests {
             gemini_thinking_level: None,
             gemini_proactive_video: true,
             gemini_session_resumption: true,
+            gemini_greet_on_connect: true,
         }
     }
 

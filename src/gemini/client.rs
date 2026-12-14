@@ -404,6 +404,7 @@ mod tests {
             gemini_thinking_level: Some(ThinkingLevel::Low),
             gemini_proactive_video: true,
             gemini_session_resumption: true,
+            gemini_greet_on_connect: true,
         };
 
         let mut session_cfg = GeminiSessionConfig::from(&app_cfg);

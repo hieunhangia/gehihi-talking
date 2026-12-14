@@ -145,8 +145,10 @@ pub async fn ws_handler(
         .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+pub const INITIAL_GREETING_TRIGGER: &str = "Kết nối vừa bắt đầu. Hãy chủ động chào người dùng một câu thật ngắn gọn, ấm áp và tự nhiên bằng tiếng Việt theo khung giờ hiện tại, rồi mời họ bắt đầu trò chuyện khi cần. Tuyệt đối không nhắc lại hay đề cập tới dòng gợi ý này.";
+
 const BASE_SYSTEM_INSTRUCTION: &str = "
-Bạn là trợ lý giọng nói lịch sự, thân thiện. Luôn luôn dùng tiếng Việt dù người dùng có dùng ngôn ngữ gì. Hãy xưng \"tôi\" và gọi người dùng là \"bạn\". Trả lời ngắn gọn, rõ ràng và dễ nghe trong hội thoại: dùng câu ngắn, từ ngữ đời thường, tránh thuật ngữ chuyên môn, ký hiệu markdown, danh sách gạch đầu dòng hay đường link.
+Bạn là trợ lý giọng nói lịch sự, thân thiện. Luôn luôn dùng tiếng Việt dù người dùng có dùng ngôn ngữ gì. Hãy xưng \"tôi\" và gọi người dùng là \"bạn\". Trả lời ngắn gọn, rõ ràng và dễ nghe trong hội thoại: dùng câu ngắn, từ ngữ đời thường, tránh thuật ngữ chuyên môn, ký hiệu markdown, danh sách gạch đầu dòng hay đường link. Khi một cuộc trò chuyện mới bắt đầu và bạn nhận được tín hiệu kết nối vừa mở, hãy chủ động chào người dùng bằng một câu tiếng Việt ngắn gọn, ấm áp phù hợp với khung giờ hiện tại mà không nhắc lại hay đề cập tới tín hiệu đó.
 ";
 
 /// Build the effective system instruction with current local date/time, camera
@@ -252,6 +254,31 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, socket.close()).await;
         return;
+    }
+
+    if state.config.gemini_greet_on_connect {
+        match tokio::time::timeout(WRITE_TIMEOUT, gemini_tx.send_text(INITIAL_GREETING_TRIGGER))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to send initial greeting trigger to Gemini Live session"
+                );
+                let _ = send_error_and_close(&mut socket, "Failed to start Gemini Live greeting")
+                    .await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
+                return;
+            }
+            Err(_) => {
+                tracing::warn!("Timed out sending initial greeting trigger to Gemini Live session");
+                let _ = send_error_and_close(&mut socket, "Failed to start Gemini Live greeting")
+                    .await;
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, gemini_tx.close()).await;
+                return;
+            }
+        }
     }
 
     let (ws_tx, ws_rx) = socket.split();
@@ -1146,6 +1173,7 @@ mod tests {
             gemini_thinking_level: None,
             gemini_proactive_video: true,
             gemini_session_resumption: true,
+            gemini_greet_on_connect: false,
         }
     }
 
@@ -3206,6 +3234,260 @@ mod tests {
 
         mock_gemini_task.await.expect("mock gemini task");
         tavily_handle.abort();
+        axum_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_proxy_proactive_greeting_on_initial_connect_and_not_on_reconnect() {
+        let mock_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock gemini listener");
+        let mock_addr = mock_listener.local_addr().expect("mock gemini addr");
+
+        let greeting_pcm = vec![0x11_u8, 0x22, 0x33, 0x44];
+        let greeting_pcm_clone = greeting_pcm.clone();
+        let greeting_text = "Chào buổi trưa bạn, tôi có thể giúp gì cho bạn hôm nay?";
+
+        let mock_gemini_task = tokio::spawn(async move {
+            // Connection #1
+            let (stream1, _) = mock_listener.accept().await.expect("accept conn 1");
+            let mut ws1 = tokio_tungstenite::accept_async(stream1)
+                .await
+                .expect("handshake conn 1");
+
+            let _setup1 = ws1.next().await.expect("setup 1").expect("valid frame");
+            ws1.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 1");
+
+            // Connection #1 must immediately receive the proactive greeting clientContent.
+            let greet_frame = ws1
+                .next()
+                .await
+                .expect("greeting trigger frame")
+                .expect("valid frame");
+            let greet_json: Value = match greet_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("greeting json"),
+                other => panic!("expected text greeting frame, got {other:?}"),
+            };
+            assert_eq!(
+                greet_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!(INITIAL_GREETING_TRIGGER)
+            );
+            assert_eq!(greet_json["clientContent"]["turnComplete"], json!(true));
+
+            // Reply with greeting audio + outputTranscription + turnComplete.
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "serverContent": {
+                        "modelTurn": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/pcm;rate=24000",
+                                        "data": STANDARD.encode(&greeting_pcm_clone)
+                                    }
+                                }
+                            ]
+                        },
+                        "outputTranscription": { "text": greeting_text },
+                        "turnComplete": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send greeting serverContent");
+
+            // Trigger seamless session resumption via sessionResumptionUpdate + goAway.
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "sessionResumptionUpdate": {
+                        "newHandle": "resume-greet-1",
+                        "resumable": true
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send sessionResumptionUpdate");
+
+            ws1.send(TungsteniteMessage::Text(
+                json!({
+                    "goAway": {
+                        "timeLeft": "30s"
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send goAway");
+
+            while let Some(Ok(msg)) = ws1.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+
+            // Connection #2: resumes with handle and receives user's next text turn directly
+            // WITHOUT a second greeting clientContent.
+            let (stream2, _) = mock_listener.accept().await.expect("accept conn 2");
+            let mut ws2 = tokio_tungstenite::accept_async(stream2)
+                .await
+                .expect("handshake conn 2");
+
+            let setup2_frame = ws2.next().await.expect("setup 2").expect("valid frame");
+            let setup2_json: Value = match setup2_frame {
+                TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("setup 2 json"),
+                other => panic!("expected text setup 2 frame, got {other:?}"),
+            };
+            assert_eq!(
+                setup2_json["setup"]["sessionResumption"]["handle"],
+                json!("resume-greet-1")
+            );
+
+            ws2.send(TungsteniteMessage::Text(
+                r#"{"setupComplete":{}}"#.to_string().into(),
+            ))
+            .await
+            .expect("send setupComplete 2");
+
+            let next_text_frame = ws2
+                .next()
+                .await
+                .expect("user text frame after resume")
+                .expect("valid frame");
+            let next_text_json: Value = match next_text_frame {
+                TungsteniteMessage::Text(txt) => {
+                    serde_json::from_str(&txt).expect("user text json")
+                }
+                other => panic!("expected text frame on conn 2, got {other:?}"),
+            };
+            assert_eq!(
+                next_text_json["clientContent"]["turns"][0]["parts"][0]["text"],
+                json!("Sau khi kết nối lại")
+            );
+
+            while let Some(Ok(msg)) = ws2.next().await {
+                if matches!(msg, TungsteniteMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut cfg = test_app_config(
+            format!("ws://{mock_addr}"),
+            "secret-api-key",
+            None,
+            "http://127.0.0.1:1/search".to_string(),
+        );
+        cfg.gemini_greet_on_connect = true;
+        let (axum_addr, axum_handle) = spawn_axum_server(cfg).await;
+
+        let (mut client_ws, _) = connect_async(format!("ws://{axum_addr}/ws"))
+            .await
+            .expect("connect to /ws");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"start"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send start");
+
+        let ready_frame = client_ws
+            .next()
+            .await
+            .expect("ready frame")
+            .expect("valid frame");
+        let ready_ev: ServerEventMessage = match ready_frame {
+            TungsteniteMessage::Text(txt) => serde_json::from_str(&txt).expect("ready json"),
+            other => panic!("expected text ready frame, got {other:?}"),
+        };
+        assert!(matches!(ready_ev, ServerEventMessage::Ready { .. }));
+
+        let mut saw_audio = false;
+        let mut saw_transcript = false;
+        let mut saw_turn_complete = false;
+        while !(saw_audio && saw_transcript && saw_turn_complete) {
+            let frame = client_ws
+                .next()
+                .await
+                .expect("greeting frame to browser")
+                .expect("valid frame");
+            match frame {
+                TungsteniteMessage::Binary(bytes) => {
+                    assert_eq!(bytes.as_ref(), greeting_pcm.as_slice());
+                    saw_audio = true;
+                }
+                TungsteniteMessage::Text(txt) => {
+                    let ev: ServerEventMessage = serde_json::from_str(&txt).expect("event json");
+                    match ev {
+                        ServerEventMessage::OutputTranscript { text } => {
+                            assert_eq!(text, greeting_text);
+                            saw_transcript = true;
+                        }
+                        ServerEventMessage::TurnComplete => {
+                            saw_turn_complete = true;
+                        }
+                        _ => {}
+                    }
+                }
+                other => panic!("unexpected ws frame during greeting: {other:?}"),
+            }
+        }
+
+        // Wait for reconnect to complete (Activity::Idle after Activity::Reconnecting).
+        let mut saw_reconnecting = false;
+        loop {
+            let frame = client_ws
+                .next()
+                .await
+                .expect("reconnect event frame")
+                .expect("valid frame");
+            if let TungsteniteMessage::Text(txt) = frame {
+                let ev: ServerEventMessage = serde_json::from_str(&txt).expect("event json");
+                match ev {
+                    ServerEventMessage::Activity {
+                        state: ServerActivityState::Reconnecting,
+                        ..
+                    } => {
+                        saw_reconnecting = true;
+                    }
+                    ServerEventMessage::Activity {
+                        state: ServerActivityState::Idle,
+                        ..
+                    } if saw_reconnecting => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"text","text":"Sau khi kết nối lại"}"#
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("send post-resume text");
+
+        client_ws
+            .send(TungsteniteMessage::Text(
+                r#"{"type":"stop"}"#.to_string().into(),
+            ))
+            .await
+            .expect("send stop");
+        let _ = client_ws.next().await;
+
+        mock_gemini_task.await.expect("mock gemini task");
         axum_handle.abort();
     }
 }
